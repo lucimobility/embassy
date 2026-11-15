@@ -51,7 +51,7 @@ pub(crate) trait SealedInstance: InstanceGate {
     const FLEXCOMM: pac::lp_flexcomm::LpFlexcomm;
 }
 
-/// Claim and bring up the `LP_FLEXCOMMn` hosting `T` in its I2c personality.
+/// Claim and bring up the `LP_FLEXCOMMn` hosting `T` for its I2C function.
 #[cfg(feature = "_mcxn")]
 pub(crate) fn enable_flexcomm<T: Instance>(
     source: crate::clocks::periph_helpers::FlexcommClockSel,
@@ -69,7 +69,7 @@ pub(crate) fn enable_flexcomm<T: Instance>(
         crate::clocks::periph_helpers::enable_flexcomm::<T>(
             T::FLEXCOMM_INDEX,
             T::FLEXCOMM,
-            pac::lp_flexcomm::Persel::I2c,
+            crate::clocks::periph_helpers::FlexcommFunction::I2c,
             source,
             div,
         )

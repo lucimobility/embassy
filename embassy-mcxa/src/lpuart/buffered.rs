@@ -15,6 +15,7 @@ impl Mode for Buffered {}
 impl<'a> Lpuart<'a, Buffered> {
     /// Common initialization logic
     fn init_buffered<T: Instance>(
+        function: FlexcommFunction,
         tx_buffer: Option<&'a mut [u8]>,
         rx_buffer: Option<&'a mut [u8]>,
         config: Config,
@@ -39,7 +40,7 @@ impl<'a> Lpuart<'a, Buffered> {
         }
 
         // Enable clocks and initialize hardware
-        let wake_guard = Self::init::<T>(enable_tx, enable_rx, enable_cts, enable_rts, config)?;
+        let wake_guard = Self::init_for::<T>(function, enable_tx, enable_rx, enable_cts, enable_rts, config)?;
 
         // Enable interrupts for buffered operation
         cortex_m::interrupt::free(|_| {
@@ -72,6 +73,7 @@ impl<'a> Lpuart<'a, Buffered> {
         config: Config,
     ) -> Result<Self, Error> {
         let wg = Self::init_buffered::<T>(
+            UART_ALONE,
             Some(tx_buffer),
             Some(rx_buffer),
             config,
@@ -108,6 +110,50 @@ impl<'a> Lpuart<'a, Buffered> {
         rx_pin.as_rx();
 
         Self::new_inner_buffered::<T>(tx_pin.into(), rx_pin.into(), None, None, tx_buffer, rx_buffer, config)
+    }
+
+    /// Create a new full duplex buffered LPUART that shares its `LP_FLEXCOMMn`
+    /// with LPI2Cn, using the UART and I2C personality.
+    ///
+    /// TXD and RXD move to FC_P2 and FC_P3, leaving FC_P0/FC_P1 to LPI2Cn's
+    /// SDA/SCL. LPUARTn and LPI2Cn can be constructed in either order, and
+    /// the second must request the same functional clock (`source` and `div`)
+    /// as the first. Bind both drivers' handlers to `LP_FLEXCOMMn`.
+    ///
+    /// Any external pin will be placed into Disabled state upon Drop.
+    ///
+    /// ## SAFETY
+    ///
+    /// You must NOT call `core::mem::forget` on `Lpuart` if `rx_buffer` or `tx_buffer` are not
+    /// `'static`. This will cause memory corruption.
+    #[cfg(feature = "_mcxn")]
+    pub fn new_buffered_shared<T: Instance>(
+        _inner: Peri<'a, T>,
+        tx_pin: Peri<'a, impl SharedTxPin<T>>,
+        rx_pin: Peri<'a, impl SharedRxPin<T>>,
+        _irq: impl interrupt::typelevel::Binding<T::Interrupt, BufferedInterruptHandler<T>> + 'a,
+        tx_buffer: &'a mut [u8],
+        rx_buffer: &'a mut [u8],
+        config: Config,
+    ) -> Result<Self, Error> {
+        let wg = Self::init_buffered::<T>(
+            FlexcommFunction::UartShared,
+            Some(tx_buffer),
+            Some(rx_buffer),
+            config,
+            true,
+            true,
+            false,
+            false,
+        )?;
+
+        // Muxed after the claim, so a refused claim leaves the pads alone.
+        tx_pin.as_shared_tx();
+        rx_pin.as_shared_rx();
+        Ok(Self {
+            tx: LpuartTx::new_inner::<T>(tx_pin.into(), None, Buffered, wg.clone()),
+            rx: LpuartRx::new_inner::<T>(rx_pin.into(), None, Buffered, wg),
+        })
     }
 
     /// Create a new buffered LPUART instance with RTS/CTS flow control.
@@ -251,6 +297,7 @@ impl<'a> LpuartTx<'a, Buffered> {
         config: Config,
     ) -> Result<Self, Error> {
         let wg = Lpuart::<'a, Buffered>::init_buffered::<T>(
+            UART_ALONE,
             Some(tx_buffer),
             None,
             config,
@@ -399,6 +446,7 @@ impl<'a> LpuartRx<'a, Buffered> {
         config: Config,
     ) -> Result<Self, Error> {
         let wg = Lpuart::<'a, Buffered>::init_buffered::<T>(
+            UART_ALONE,
             None,
             Some(rx_buffer),
             config,
@@ -530,6 +578,13 @@ pub struct BufferedInterruptHandler<T: Instance> {
 impl<T: Instance> crate::interrupt::typelevel::Handler<T::Interrupt> for BufferedInterruptHandler<T> {
     unsafe fn on_interrupt() {
         T::PERF_INT_INCR();
+        #[cfg(feature = "_mcxn")]
+        if !crate::clocks::periph_helpers::flexcomm_hosts(
+            T::FLEXCOMM,
+            crate::clocks::periph_helpers::FlexcommFunction::Uart,
+        ) {
+            return;
+        }
 
         let regs = T::info().regs();
         let state = T::state();

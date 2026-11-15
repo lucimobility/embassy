@@ -94,6 +94,10 @@ pub enum ClockError {
     /// `LP_FLEXCOMMn` is owned by a driver of another personality (LPUARTn,
     /// LPSPIn or LPI2Cn). Contains `n`.
     FlexcommInUse(u8),
+    /// LPUARTn and LPI2Cn share `LP_FLEXCOMMn`, and the second driver requested
+    /// a different functional clock from the one the first programmed.
+    /// Contains `n`.
+    FlexcommClockMismatch(u8),
 }
 
 impl core::fmt::Display for ClockError {
@@ -105,6 +109,7 @@ impl core::fmt::Display for ClockError {
             Self::Timeout(phase) => write!(f, "timed out during {phase}"),
             Self::InvalidReadback(phase) => write!(f, "invalid readback during {phase}"),
             Self::FlexcommInUse(n) => write!(f, "LP_FLEXCOMM{n} is in use by another personality"),
+            Self::FlexcommClockMismatch(n) => write!(f, "LP_FLEXCOMM{n} is shared with a different functional clock"),
         }
     }
 }
@@ -330,7 +335,9 @@ pub(crate) fn enable_ostimer_clock() -> Result<(), ClockError> {
 
 /// Peripheral functional-clock selection for MCXN.
 pub mod periph_helpers {
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use core::cell::Cell;
+
+    use critical_section::Mutex;
 
     use super::{ClockError, ClockPhase, Gate, wait};
     use crate::pac;
@@ -418,35 +425,132 @@ pub mod periph_helpers {
     /// Number of `LP_FLEXCOMMn` slots tracked for ownership.
     const FLEXCOMM_COUNT: usize = 10;
 
-    /// The personality (`PSELID.PERSEL` bits) that owns each `LP_FLEXCOMMn`;
-    /// 0 when free.
-    ///
-    /// `LPUARTn`, `LPSPIn` and `LPI2Cn` are separate singletons over one block,
-    /// so ownership is arbitrated here rather than by the type system. A claim
-    /// by the personality that already holds the slot succeeds: the singleton
-    /// for that personality is unique, so the holder is the same peripheral
-    /// (re-initialized after a leaked driver, or by a controller/target pair
-    /// constructed one after the other).
-    static FLEXCOMM_OWNER: [AtomicU8; FLEXCOMM_COUNT] = [const { AtomicU8::new(0) }; FLEXCOMM_COUNT];
+    /// A communications function hosted by an `LP_FLEXCOMMn`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum FlexcommFunction {
+        /// LPUARTn with TXD/RXD on FC_P1/FC_P0 (`PERSEL` = UART).
+        Uart,
+        /// LPUARTn with TXD/RXD on FC_P2/FC_P3, beside LPI2Cn (`PERSEL` = UART
+        /// and I2C).
+        UartShared,
+        /// LPSPIn (`PERSEL` = SPI).
+        Spi,
+        /// LPI2Cn, alone (`PERSEL` = I2C) or beside LPUARTn.
+        I2c,
+    }
 
-    fn claim_flexcomm(index: usize, persel: Persel) -> Result<(), ClockError> {
-        let bits = persel.to_bits();
-        match FLEXCOMM_OWNER[index].compare_exchange(0, bits, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Ok(()),
-            Err(owner) if owner == bits => Ok(()),
-            Err(_) => Err(ClockError::FlexcommInUse(index as u8)),
+    impl FlexcommFunction {
+        const fn bit(self) -> u8 {
+            match self {
+                Self::Uart | Self::UartShared => 1 << 0,
+                Self::Spi => 1 << 1,
+                Self::I2c => 1 << 2,
+            }
+        }
+
+        const fn persel(self) -> Persel {
+            match self {
+                Self::Uart => Persel::Uart,
+                Self::UartShared => Persel::UartAndI2c,
+                Self::Spi => Persel::Spi,
+                Self::I2c => Persel::I2c,
+            }
         }
     }
 
-    /// Release `LP_FLEXCOMMn` if `persel` owns it.
-    pub(crate) fn release_flexcomm(index: usize, persel: Persel) {
-        let _ = FLEXCOMM_OWNER[index].compare_exchange(persel.to_bits(), 0, Ordering::AcqRel, Ordering::Relaxed);
+    /// The selected personality of one `LP_FLEXCOMMn` and the functions in use.
+    #[derive(Copy, Clone)]
+    struct Slot {
+        persel: Persel,
+        functions: u8,
     }
 
-    /// Ownership of an `LP_FLEXCOMMn` personality, released on drop.
+    /// Ownership of each `LP_FLEXCOMMn`.
+    ///
+    /// `LPUARTn`, `LPSPIn` and `LPI2Cn` are separate singletons over one block,
+    /// so ownership is arbitrated here rather than by the type system. A claim
+    /// by a function that already holds the slot succeeds: the singleton for
+    /// that function is unique, so the holder is the same peripheral
+    /// (re-initialized after a leaked driver, or by a controller/target pair
+    /// constructed one after the other).
+    static FLEXCOMM_SLOTS: Mutex<Cell<[Slot; FLEXCOMM_COUNT]>> = Mutex::new(Cell::new(
+        [Slot {
+            persel: Persel::None,
+            functions: 0,
+        }; FLEXCOMM_COUNT],
+    ));
+
+    /// How a claim brings up its function.
+    enum Claim {
+        /// No other function holds the block: gate, clock, reset and select.
+        Fresh,
+        /// Another function is live: leave the clock and reset alone.
+        Join,
+    }
+
+    fn claim_flexcomm(index: usize, function: FlexcommFunction) -> Result<Claim, ClockError> {
+        critical_section::with(|cs| {
+            let cell = FLEXCOMM_SLOTS.borrow(cs);
+            let mut slots = cell.get();
+            let slot = &mut slots[index];
+            let claim = if slot.functions & !function.bit() == 0 {
+                slot.persel = function.persel();
+                Claim::Fresh
+            } else {
+                // `slot.persel` only tells the UART personalities apart here;
+                // whether `PSELID` still needs switching is read back from the
+                // hardware, since a refused join may have left it unchanged.
+                match (function, slot.persel) {
+                    (FlexcommFunction::I2c, Persel::UartAndI2c) => Claim::Join,
+                    (FlexcommFunction::UartShared, Persel::I2c | Persel::UartAndI2c) => {
+                        slot.persel = Persel::UartAndI2c;
+                        Claim::Join
+                    }
+                    _ => return Err(ClockError::FlexcommInUse(index as u8)),
+                }
+            };
+            slot.functions |= function.bit();
+            cell.set(slots);
+            Ok(claim)
+        })
+    }
+
+    /// Whether the personality `flexcomm` selects includes `function`, so its
+    /// sub-block's registers are reachable.
+    ///
+    /// `LP_FLEXCOMMn` has one interrupt line, so a handler bound to it can run
+    /// while another personality is selected, and must check this before
+    /// touching its registers.
+    pub(crate) fn flexcomm_hosts(flexcomm: pac::lp_flexcomm::LpFlexcomm, function: FlexcommFunction) -> bool {
+        let persel = flexcomm.pselid().read().persel();
+        match function {
+            FlexcommFunction::Uart | FlexcommFunction::UartShared => {
+                matches!(persel, Persel::Uart | Persel::UartAndI2c)
+            }
+            FlexcommFunction::Spi => persel == Persel::Spi,
+            FlexcommFunction::I2c => matches!(persel, Persel::I2c | Persel::UartAndI2c),
+        }
+    }
+
+    /// Release `function`'s hold on `LP_FLEXCOMMn`.
+    ///
+    /// Returns `true` if no function holds the block afterwards, so the caller
+    /// may gate its clock and disable its interrupt.
+    pub(crate) fn release_flexcomm(index: usize, function: FlexcommFunction) -> bool {
+        critical_section::with(|cs| {
+            let cell = FLEXCOMM_SLOTS.borrow(cs);
+            let mut slots = cell.get();
+            slots[index].functions &= !function.bit();
+            let free = slots[index].functions == 0;
+            cell.set(slots);
+            free
+        })
+    }
+
+    /// A function's hold on an `LP_FLEXCOMMn`, released on drop.
     pub(crate) struct FlexcommOwner {
         index: u8,
-        persel: Persel,
+        function: FlexcommFunction,
     }
 
     impl FlexcommOwner {
@@ -459,57 +563,87 @@ pub mod periph_helpers {
 
     impl Drop for FlexcommOwner {
         fn drop(&mut self) {
-            release_flexcomm(self.index as usize, self.persel);
+            release_flexcomm(self.index as usize, self.function);
         }
     }
 
-    /// Claim `LP_FLEXCOMMn` for `persel` and bring it up.
+    /// Claim `LP_FLEXCOMMn` for `function` and bring it up.
     ///
-    /// RM 66.2.4: the clock source and divider are programmed while the bus
-    /// clock is gated, then the block is reset and `PSELID.PERSEL` is written
-    /// before any register of the selected sub-block is accessed. The reset also
-    /// clears any personality a previous owner selected.
+    /// When no other function holds the block, the clock source and divider
+    /// are programmed while the bus clock is gated, then the block is reset
+    /// and `PSELID.PERSEL` is written before any register of the selected
+    /// sub-block is accessed (RM 66.2.4). The reset also clears any
+    /// personality a previous owner selected.
     ///
-    /// Fails with [`ClockError::FlexcommInUse`], without touching the hardware,
-    /// if a driver of another personality owns the block.
+    /// LPUARTn on FC_P2/FC_P3 and LPI2Cn can hold the block together in the
+    /// UART and I2C personality. The second of them joins without a reset and
+    /// must request the functional clock the first one programmed, since the
+    /// two share it.
+    ///
+    /// Fails without touching the hardware with [`ClockError::FlexcommInUse`]
+    /// if a function that cannot share the block holds it, or with
+    /// [`ClockError::FlexcommClockMismatch`] if the shared clock differs.
     ///
     /// # Safety
     ///
-    /// No other driver of the same personality may be using `LP_FLEXCOMMn`.
+    /// No other driver of the same function may be using `LP_FLEXCOMMn`.
     pub(crate) unsafe fn enable_flexcomm<G: Gate>(
         index: usize,
         flexcomm: pac::lp_flexcomm::LpFlexcomm,
-        persel: Persel,
+        function: FlexcommFunction,
         source: FlexcommClockSel,
         div: Div8,
     ) -> Result<(PreEnableParts, FlexcommOwner), ClockError> {
-        claim_flexcomm(index, persel)?;
+        let claim = claim_flexcomm(index, function)?;
         let owner = FlexcommOwner {
             index: index as u8,
-            persel,
+            function,
         };
 
         let syscon = pac::SYSCON0;
-        unsafe { G::disable()? };
-
-        syscon.fcclksel(index).write(|w| w.set_sel(source.sel_bits().into()));
         let clkdiv = syscon.flexcommclkdiv(index);
-        clkdiv.write(|w| {
-            w.set_div(div.into_bits());
-            w.set_halt(true);
-            w.set_reset(true);
-        });
-        clkdiv.write(|w| w.set_div(div.into_bits()));
-        wait(ClockPhase::PeripheralGate, || !clkdiv.read().unstab())?;
-        if syscon.fcclksel(index).read().sel().to_bits() != source.sel_bits() || clkdiv.read().div() != div.into_bits()
-        {
-            return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
-        }
+        let select = |persel: Persel| {
+            flexcomm.pselid().write(|w| w.set_persel(persel));
+            if flexcomm.pselid().read().persel() != persel {
+                return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+            }
+            Ok(())
+        };
 
-        unsafe { G::initialize()? };
-        flexcomm.pselid().write(|w| w.set_persel(persel));
-        if flexcomm.pselid().read().persel() != persel {
-            return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+        match claim {
+            Claim::Join => {
+                if syscon.fcclksel(index).read().sel().to_bits() != source.sel_bits()
+                    || clkdiv.read().div() != div.into_bits()
+                {
+                    return Err(ClockError::FlexcommClockMismatch(index as u8));
+                }
+                // LPI2Cn keeps SDA/SCL on FC_P0/FC_P1 in both personalities, so
+                // switching from I2C to UART and I2C leaves it undisturbed.
+                let persel = function.persel();
+                if persel == Persel::UartAndI2c && flexcomm.pselid().read().persel() != persel {
+                    select(persel)?;
+                }
+            }
+            Claim::Fresh => {
+                unsafe { G::disable()? };
+
+                syscon.fcclksel(index).write(|w| w.set_sel(source.sel_bits().into()));
+                clkdiv.write(|w| {
+                    w.set_div(div.into_bits());
+                    w.set_halt(true);
+                    w.set_reset(true);
+                });
+                clkdiv.write(|w| w.set_div(div.into_bits()));
+                wait(ClockPhase::PeripheralGate, || !clkdiv.read().unstab())?;
+                if syscon.fcclksel(index).read().sel().to_bits() != source.sel_bits()
+                    || clkdiv.read().div() != div.into_bits()
+                {
+                    return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+                }
+
+                unsafe { G::initialize()? };
+                select(function.persel())?;
+            }
         }
 
         Ok((

@@ -35,13 +35,22 @@ FRO12M through the 8-bit `FLEXCOMMCLKDIVn`
 TXD/RXD swap.
 
 Each `LP_FLEXCOMMn` hosts LPUARTn, LPSPIn and LPI2Cn behind one `PSELID`
-personality, so only one of the three can be in use at a time. Constructing a
-driver claims the flexcomm for its personality. While a driver of another
-personality holds it, the constructor fails with
+personality. Constructing a driver claims the flexcomm for its function. While
+a driver that cannot share it holds it, the constructor fails with
 `ClockError::FlexcommInUse(n)`, inside the driver's `ClockSetup` error, without
 touching the hardware. Dropping the driver releases the claim; for LPUART, that
-happens when both halves are dropped. The combined UART + I2C personality is
-not supported.
+happens when both halves are dropped.
+
+LPUARTn and LPI2Cn can share a flexcomm through the UART and I2C personality.
+Construct the UART with `Lpuart::new_blocking_shared` or
+`Lpuart::new_buffered_shared`, which take TXD/RXD on the FC_P2/FC_P3 pads
+(`lpuart::SharedTxPin`/`SharedRxPin`); LPI2Cn keeps SDA/SCL on FC_P0/FC_P1.
+The two can be constructed in either order. The second must request the same
+functional clock as the first, or it fails with
+`ClockError::FlexcommClockMismatch(n)`. Bind both drivers' handlers to
+`LP_FLEXCOMMn` (e.g. `LP_FLEXCOMM2 =>
+lpuart::BufferedInterruptHandler<LPUART2>,
+i2c::controller::InterruptHandler<LPI2C2>`). The shared UART has no RTS/CTS.
 
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for

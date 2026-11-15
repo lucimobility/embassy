@@ -74,6 +74,13 @@ pub struct InterruptHandler<T: Instance> {
 impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandler<T> {
     unsafe fn on_interrupt() {
         T::PERF_INT_INCR();
+        #[cfg(feature = "_mcxn")]
+        if !crate::clocks::periph_helpers::flexcomm_hosts(
+            T::FLEXCOMM,
+            crate::clocks::periph_helpers::FlexcommFunction::Spi,
+        ) {
+            return;
+        }
         let r = T::info().regs().ier().read().0;
         if r != 0 {
             T::info().regs().ier().write(|w| w.0 = 0);

@@ -480,9 +480,63 @@ pub trait RtsPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
     fn as_rts(&self);
 }
 
+/// TXD on FC_P2, for LPUARTn sharing `LP_FLEXCOMMn` with LPI2Cn.
+///
+/// See [`Lpuart::new_blocking_shared`].
+#[cfg(feature = "_mcxn")]
+pub trait SharedTxPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
+    /// convert the pin to appropriate function for shared Lpuart Tx usage
+    fn as_shared_tx(&self);
+}
+
+/// RXD on FC_P3, for LPUARTn sharing `LP_FLEXCOMMn` with LPI2Cn.
+///
+/// See [`Lpuart::new_blocking_shared`].
+#[cfg(feature = "_mcxn")]
+pub trait SharedRxPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
+    /// convert the pin to appropriate function for shared Lpuart Rx usage
+    fn as_shared_rx(&self);
+}
+
+/// The `LP_FLEXCOMMn` function an LPUART driver claims.
+#[cfg(feature = "_mcxn")]
+type FlexcommFunction = crate::clocks::periph_helpers::FlexcommFunction;
+#[cfg(not(feature = "_mcxn"))]
+type FlexcommFunction = ();
+
+/// LPUARTn alone on its `LP_FLEXCOMMn`, with TXD/RXD on FC_P1/FC_P0.
+#[cfg(feature = "_mcxn")]
+const UART_ALONE: FlexcommFunction = FlexcommFunction::Uart;
+#[cfg(not(feature = "_mcxn"))]
+const UART_ALONE: FlexcommFunction = ();
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_lpuart_pin {
+    // In the UART and I2C personality, FC_P2 (RTS_B alone) carries TXD and
+    // FC_P3 (CTS_B alone) carries RXD, on the same pad mux.
+    ($inst:ident, $pin:ident, $alt:ident, SHARED_TXD) => {
+        impl $crate::lpuart::SharedTxPin<$crate::peripherals::$inst> for $crate::peripherals::$pin {
+            fn as_shared_tx(&self) {
+                use $crate::gpio::SealedPin;
+                self.set_pull($crate::gpio::Pull::Disabled);
+                self.set_slew_rate($crate::gpio::SlewRate::Fast.into());
+                self.set_drive_strength($crate::gpio::DriveStrength::Normal.into());
+                self.set_function($crate::gpio::Mux::$alt);
+                self.set_enable_input_buffer(false);
+            }
+        }
+    };
+    ($inst:ident, $pin:ident, $alt:ident, SHARED_RXD) => {
+        impl $crate::lpuart::SharedRxPin<$crate::peripherals::$inst> for $crate::peripherals::$pin {
+            fn as_shared_rx(&self) {
+                use $crate::gpio::SealedPin;
+                self.set_pull($crate::gpio::Pull::Disabled);
+                self.set_function($crate::gpio::Mux::$alt);
+                self.set_enable_input_buffer(true);
+            }
+        }
+    };
     ($inst:ident, $pin:ident, $alt:ident, TXD) => {
         impl $crate::lpuart::TxPin<$crate::peripherals::$inst> for $crate::peripherals::$pin {
             const MUX: $crate::gpio::Mux = $crate::gpio::Mux::$alt;
@@ -761,6 +815,7 @@ pub struct LpuartRx<'a, M: Mode> {
     _phantom: PhantomData<&'a mut ()>,
 }
 
+#[cfg(not(feature = "_mcxn"))]
 fn disable_peripheral(info: &'static Info) {
     // Clear all status flags
     clear_all_status_flags(info);
@@ -775,9 +830,21 @@ fn disable_peripheral(info: &'static Info) {
     unsafe {
         (info.clock_disable)();
     }
+}
 
-    #[cfg(feature = "_mcxn")]
-    crate::clocks::periph_helpers::release_flexcomm(info.flexcomm_index, crate::pac::lp_flexcomm::Persel::Uart);
+#[cfg(feature = "_mcxn")]
+fn disable_peripheral(info: &'static Info) {
+    clear_all_status_flags(info);
+    info.regs().ctrl().write(|w| w.0 = 0);
+
+    // The interrupt line and the bus clock belong to the whole LP_FLEXCOMMn,
+    // which LPI2Cn may still be using.
+    if crate::clocks::periph_helpers::release_flexcomm(info.flexcomm_index, FlexcommFunction::Uart) {
+        (info.int_disable)();
+        unsafe {
+            (info.clock_disable)();
+        }
+    }
 }
 
 impl<M: Mode> Drop for LpuartTx<'_, M> {
@@ -836,6 +903,18 @@ impl<'a, M: Mode> Lpuart<'a, M> {
         enable_rx_rts: bool,
         config: Config,
     ) -> Result<Option<WakeGuard>, Error> {
+        Self::init_for::<T>(UART_ALONE, enable_tx, enable_rx, enable_tx_cts, enable_rx_rts, config)
+    }
+
+    #[cfg_attr(not(feature = "_mcxn"), allow(unused_variables))]
+    fn init_for<T: Instance>(
+        function: FlexcommFunction,
+        enable_tx: bool,
+        enable_rx: bool,
+        enable_tx_cts: bool,
+        enable_rx_rts: bool,
+        config: Config,
+    ) -> Result<Option<WakeGuard>, Error> {
         // Check if the peripheral was leaked using [core::mem::forget], and clean up the peripheral.
         if T::state().tx_rx_refmask.fetch_any_alive_reset() {
             disable_peripheral(T::info());
@@ -859,7 +938,7 @@ impl<'a, M: Mode> Lpuart<'a, M> {
             crate::clocks::periph_helpers::enable_flexcomm::<T>(
                 T::FLEXCOMM_INDEX,
                 T::FLEXCOMM,
-                crate::pac::lp_flexcomm::Persel::Uart,
+                function,
                 config.source,
                 config.div,
             )

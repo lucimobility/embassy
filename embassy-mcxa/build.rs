@@ -750,6 +750,20 @@ fn generate_lpuart_pin_impls() -> TokenStream {
                     #feature_gate
                     crate::impl_lpuart_pin!(#lpuart_name, #pin_name, #mux, #signal_name);
                 });
+
+                // The MCXN UART and I2C personality carries TXD/RXD on the
+                // FC_P2/FC_P3 pads, which are RTS_B/CTS_B in the UART one.
+                let shared = match signal.name {
+                    "RTS_B" if is_mcxn() => Some(format_ident!("SHARED_TXD")),
+                    "CTS_B" if is_mcxn() => Some(format_ident!("SHARED_RXD")),
+                    _ => None,
+                };
+                if let Some(shared) = shared {
+                    generated.extend(quote! {
+                        #feature_gate
+                        crate::impl_lpuart_pin!(#lpuart_name, #pin_name, #mux, #shared);
+                    });
+                }
             }
         }
     }

@@ -52,6 +52,33 @@ impl<'a> Lpuart<'a, Blocking> {
         })
     }
 
+    /// Create a new blocking LPUART instance that shares its `LP_FLEXCOMMn`
+    /// with LPI2Cn, using the UART and I2C personality.
+    ///
+    /// TXD and RXD move to FC_P2 and FC_P3, leaving FC_P0/FC_P1 to LPI2Cn's
+    /// SDA/SCL. LPUARTn and LPI2Cn can be constructed in either order, and
+    /// the second must request the same functional clock (`source` and `div`)
+    /// as the first. Both drivers' interrupt handlers bind to `LP_FLEXCOMMn`.
+    ///
+    /// Any external pin will be placed into Disabled state upon Drop.
+    #[cfg(feature = "_mcxn")]
+    pub fn new_blocking_shared<T: Instance>(
+        _inner: Peri<'a, T>,
+        tx_pin: Peri<'a, impl SharedTxPin<T>>,
+        rx_pin: Peri<'a, impl SharedRxPin<T>>,
+        config: Config,
+    ) -> Result<Self, Error> {
+        let wg = Self::init_for::<T>(FlexcommFunction::UartShared, true, true, false, false, config)?;
+
+        // Muxed after the claim, so a refused claim leaves the pads alone.
+        tx_pin.as_shared_tx();
+        rx_pin.as_shared_rx();
+        Ok(Self {
+            tx: LpuartTx::new_inner::<T>(tx_pin.into(), None, Blocking, wg.clone()),
+            rx: LpuartRx::new_inner::<T>(rx_pin.into(), None, Blocking, wg),
+        })
+    }
+
     /// Read data from LPUART RX blocking execution until the buffer is filled
     pub fn blocking_read(&mut self, buf: &mut [u8]) -> Result<(), Error> {
         self.rx.blocking_read(buf)

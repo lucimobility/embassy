@@ -49,7 +49,7 @@ pub(crate) trait SealedInstance: InstanceGate {
     const FLEXCOMM: pac::lp_flexcomm::LpFlexcomm;
 }
 
-/// Claim and bring up the `LP_FLEXCOMMn` hosting `T` in its Spi personality.
+/// Claim and bring up the `LP_FLEXCOMMn` hosting `T` for its SPI function.
 #[cfg(feature = "_mcxn")]
 pub(crate) fn enable_flexcomm<T: Instance>(
     source: crate::clocks::periph_helpers::FlexcommClockSel,
@@ -67,7 +67,7 @@ pub(crate) fn enable_flexcomm<T: Instance>(
         crate::clocks::periph_helpers::enable_flexcomm::<T>(
             T::FLEXCOMM_INDEX,
             T::FLEXCOMM,
-            pac::lp_flexcomm::Persel::Spi,
+            crate::clocks::periph_helpers::FlexcommFunction::Spi,
             source,
             div,
         )
