@@ -166,6 +166,10 @@ pub(crate) trait SealedPin {
             w.set_pid(self.pin().into(), !enabled);
         });
     }
+
+    fn set_open_drain(&self, open_drain: OpenDrain) {
+        modify_mcxn_pcr!(self, |w| { w.set_ode(open_drain_bits(open_drain)) });
+    }
 }
 
 /// GPIO pin trait.
@@ -308,7 +312,7 @@ impl<'d, M: Mode> Flex<'d, M> {
     /// Configure open-drain output.
     #[inline]
     pub fn set_open_drain(&mut self, open_drain: OpenDrain) {
-        modify_mcxn_pcr!(self.pin, |w| { w.set_ode(open_drain_bits(open_drain)) });
+        self.pin.set_open_drain(open_drain);
     }
 
     /// Configure the input logic inversion of this pin.

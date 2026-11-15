@@ -64,20 +64,33 @@
 //! }
 //! ```
 
+#[cfg(not(feature = "_mcxn"))]
 use core::future::poll_fn;
 use core::marker::PhantomData;
+#[cfg(not(feature = "_mcxn"))]
 use core::mem::DropGuard;
 use core::ops::Range;
+#[cfg(not(feature = "_mcxn"))]
 use core::sync::atomic::{Ordering, fence};
+#[cfg(not(feature = "_mcxn"))]
 use core::task::Poll;
 
+#[cfg(not(feature = "_mcxn"))]
 use embassy_futures::select::select;
 use embassy_hal_internal::Peri;
 
-use super::{Async, AsyncMode, Blocking, Dma, Info, Instance, Mode, SclPin, SdaPin};
+#[cfg(not(feature = "_mcxn"))]
+use super::Dma;
+use super::{Async, AsyncMode, Blocking, Info, Instance, Mode, SclPin, SdaPin};
+#[cfg(not(feature = "_mcxn"))]
 pub use crate::clocks::PoweredClock;
-pub use crate::clocks::periph_helpers::{Div4, Lpi2cClockSel, Lpi2cConfig};
-use crate::clocks::{ClockError, WakeGuard, enable_and_reset};
+#[cfg(feature = "_mcxn")]
+pub use crate::clocks::periph_helpers::Div8;
+pub use crate::clocks::periph_helpers::Lpi2cClockSel;
+#[cfg(not(feature = "_mcxn"))]
+pub use crate::clocks::periph_helpers::{Div4, Lpi2cConfig};
+use crate::clocks::{ClockError, WakeGuard};
+#[cfg(not(feature = "_mcxn"))]
 use crate::dma::{Channel, DMA_MAX_TRANSFER_SIZE, DmaChannel, TransferOptions};
 use crate::gpio::{AnyPin, SealedPin};
 use crate::interrupt;
@@ -114,6 +127,7 @@ pub enum IOError {
     Other,
 }
 
+#[cfg(not(feature = "_mcxn"))]
 impl From<crate::dma::InvalidParameters> for IOError {
     fn from(_value: crate::dma::InvalidParameters) -> Self {
         IOError::Other
@@ -248,19 +262,31 @@ pub struct Config {
 #[non_exhaustive]
 pub struct ClockConfig {
     /// Powered clock configuration
+    #[cfg(not(feature = "_mcxn"))]
     pub power: PoweredClock,
     /// LPI2C clock source
     pub source: Lpi2cClockSel,
     /// LPI2C pre-divider
+    #[cfg(not(feature = "_mcxn"))]
     pub div: Div4,
+    /// `FLEXCOMMCLKDIVn` divider
+    #[cfg(feature = "_mcxn")]
+    pub div: Div8,
 }
 
 impl Default for ClockConfig {
     fn default() -> Self {
         Self {
+            #[cfg(not(feature = "_mcxn"))]
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
+            #[cfg(not(feature = "_mcxn"))]
             source: Lpi2cClockSel::FroLfDiv,
+            #[cfg(not(feature = "_mcxn"))]
             div: const { Div4::no_div() },
+            #[cfg(feature = "_mcxn")]
+            source: Lpi2cClockSel::Fro12m,
+            #[cfg(feature = "_mcxn")]
+            div: Div8::no_div(),
         }
     }
 }
@@ -306,8 +332,12 @@ pub struct I2c<'d, M: Mode> {
     _sda: Peri<'d, AnyPin>,
     smbus_alert: Status,
     general_call: Status,
+    // Holds the DMA channels in DMA modes, which MCXN does not have yet.
+    #[cfg_attr(feature = "_mcxn", allow(dead_code))]
     mode: M,
     _wg: Option<WakeGuard>,
+    #[cfg(feature = "_mcxn")]
+    _flexcomm: crate::clocks::periph_helpers::FlexcommOwner,
 }
 
 impl<'d, M: Mode> I2c<'d, M> {
@@ -318,17 +348,25 @@ impl<'d, M: Mode> I2c<'d, M> {
         config: Config,
         mode: M,
     ) -> Result<Self, SetupError> {
-        let ClockConfig { power, source, div } = config.clock_config;
-
         // Enable clocks
-        let conf = Lpi2cConfig {
-            power,
-            source,
-            div,
-            instance: T::CLOCK_INSTANCE,
+        #[cfg(not(feature = "_mcxn"))]
+        let parts = {
+            let ClockConfig { power, source, div } = config.clock_config;
+            let conf = Lpi2cConfig {
+                power,
+                source,
+                div,
+                instance: T::CLOCK_INSTANCE,
+            };
+            unsafe { crate::clocks::enable_and_reset::<T>(&conf).map_err(SetupError::ClockSetup)? }
         };
-
-        let parts = unsafe { enable_and_reset::<T>(&conf).map_err(SetupError::ClockSetup)? };
+        // The LPI2C registers are unreachable until the hosting
+        // LP_FLEXCOMM selects this personality.
+        #[cfg(feature = "_mcxn")]
+        let (parts, flexcomm) = {
+            let ClockConfig { source, div } = config.clock_config;
+            super::enable_flexcomm::<T>(source, div).map_err(SetupError::ClockSetup)?
+        };
 
         scl.mux();
         sda.mux();
@@ -344,6 +382,8 @@ impl<'d, M: Mode> I2c<'d, M> {
             general_call: config.general_call,
             mode,
             _wg: parts.wake_guard,
+            #[cfg(feature = "_mcxn")]
+            _flexcomm: flexcomm,
         };
 
         inst.set_configuration(&config)?;
@@ -722,6 +762,7 @@ impl<'d> I2c<'d, Async> {
     }
 }
 
+#[cfg(not(feature = "_mcxn"))]
 /// Internal outcome of a single DMA TX chunk transfer (target -> controller).
 #[derive(Copy, Clone)]
 enum TxChunkOutcome {
@@ -735,6 +776,7 @@ enum TxChunkOutcome {
     NeedMore(usize),
 }
 
+#[cfg(not(feature = "_mcxn"))]
 /// Internal outcome of a single DMA RX chunk transfer (controller -> target).
 #[derive(Copy, Clone)]
 enum RxChunkOutcome {
@@ -748,6 +790,7 @@ enum RxChunkOutcome {
     Filled(usize),
 }
 
+#[cfg(not(feature = "_mcxn"))]
 impl<'d> I2c<'d, Dma<'d>> {
     /// Create a new asynchronous instance of the I2C Target bus driver with DMA support.
     ///
@@ -1255,6 +1298,7 @@ impl<'d> AsyncEngine for I2c<'d, Async> {
     }
 }
 
+#[cfg(not(feature = "_mcxn"))]
 impl<'d> AsyncEngine for I2c<'d, Dma<'d>> {
     async fn async_respond_to_read_internal(&mut self, buf: &[u8]) -> Result<ReadStatus, IOError> {
         let mut count = 0;

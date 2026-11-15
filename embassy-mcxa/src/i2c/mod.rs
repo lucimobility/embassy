@@ -4,7 +4,9 @@ use embassy_hal_internal::PeripheralType;
 use maitake_sync::WaitCell;
 
 use crate::clocks::Gate;
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::Lpi2cConfig;
+#[cfg(not(feature = "_mcxn"))]
 use crate::dma::{DmaChannel, DmaRequest};
 use crate::gpio::GpioPin;
 use crate::{interrupt, pac};
@@ -18,15 +20,60 @@ pub(crate) mod sealed {
     pub trait SealedPin<Instance> {}
 }
 
-pub(crate) trait SealedInstance: Gate<MrccPeriphConfig = Lpi2cConfig> {
+/// The family clock gate of an LPI2C instance.
+#[cfg(not(feature = "_mcxn"))]
+pub(crate) trait InstanceGate: Gate<MrccPeriphConfig = Lpi2cConfig> {}
+#[cfg(not(feature = "_mcxn"))]
+impl<T: Gate<MrccPeriphConfig = Lpi2cConfig>> InstanceGate for T {}
+/// The family clock gate of an LPI2C instance.
+#[cfg(feature = "_mcxn")]
+pub(crate) trait InstanceGate: Gate {}
+#[cfg(feature = "_mcxn")]
+impl<T: Gate> InstanceGate for T {}
+
+pub(crate) trait SealedInstance: InstanceGate {
     fn info() -> &'static Info;
 
     /// Clock instance
+    #[cfg(not(feature = "_mcxn"))]
     const CLOCK_INSTANCE: crate::clocks::periph_helpers::Lpi2cInstance;
     const PERF_INT_INCR: fn();
     const PERF_INT_WAKE_INCR: fn();
+    #[cfg(not(feature = "_mcxn"))]
     const TX_DMA_REQUEST: DmaRequest;
+    #[cfg(not(feature = "_mcxn"))]
     const RX_DMA_REQUEST: DmaRequest;
+    /// `n` of the `LP_FLEXCOMMn` that hosts this LPI2C.
+    #[cfg(feature = "_mcxn")]
+    const FLEXCOMM_INDEX: usize;
+    /// The hosting `LP_FLEXCOMMn`, for `PSELID`.
+    #[cfg(feature = "_mcxn")]
+    const FLEXCOMM: pac::lp_flexcomm::LpFlexcomm;
+}
+
+/// Claim and bring up the `LP_FLEXCOMMn` hosting `T` in its I2c personality.
+#[cfg(feature = "_mcxn")]
+pub(crate) fn enable_flexcomm<T: Instance>(
+    source: crate::clocks::periph_helpers::FlexcommClockSel,
+    div: crate::clocks::periph_helpers::Div8,
+) -> Result<
+    (
+        crate::clocks::periph_helpers::PreEnableParts,
+        crate::clocks::periph_helpers::FlexcommOwner,
+    ),
+    crate::clocks::ClockError,
+> {
+    // SAFETY: `T` is the only LPI2C singleton for this flexcomm, and the
+    // drivers that own it hold the `Peri<T>` exclusively.
+    unsafe {
+        crate::clocks::periph_helpers::enable_flexcomm::<T>(
+            T::FLEXCOMM_INDEX,
+            T::FLEXCOMM,
+            pac::lp_flexcomm::Persel::I2c,
+            source,
+            div,
+        )
+    }
 }
 
 /// I2C Instance
@@ -60,6 +107,14 @@ unsafe impl Sync for Info {}
 macro_rules! impl_lpi2c_instance {
     ($n:literal) => {
         pastey::paste! {
+            #[cfg(not(feature = "_mcxn"))]
+            $crate::impl_lpi2c_instance!($n, [<LPI2C $n>]);
+            #[cfg(feature = "_mcxn")]
+            $crate::impl_lpi2c_instance!($n, [<LP_FLEXCOMM $n>]);
+        }
+    };
+    ($n:literal, $irq:ident) => {
+        pastey::paste! {
             impl $crate::i2c::SealedInstance for $crate::peripherals::[<LPI2C $n>] {
                 fn info() -> &'static $crate::i2c::Info {
                     static INFO: $crate::i2c::Info = $crate::i2c::Info {
@@ -69,16 +124,23 @@ macro_rules! impl_lpi2c_instance {
                     &INFO
                 }
 
+                #[cfg(not(feature = "_mcxn"))]
                 const CLOCK_INSTANCE: $crate::clocks::periph_helpers::Lpi2cInstance
                     = $crate::clocks::periph_helpers::Lpi2cInstance::[<Lpi2c $n>];
                 const PERF_INT_INCR: fn() = $crate::perf_counters::[<incr_interrupt_i2c $n>];
                 const PERF_INT_WAKE_INCR: fn() = $crate::perf_counters::[<incr_interrupt_i2c $n _wake>];
-                const TX_DMA_REQUEST: DmaRequest = DmaRequest::[<Lpi2C $n Tx>];
-                const RX_DMA_REQUEST: DmaRequest = DmaRequest::[<Lpi2C $n Rx>];
+                #[cfg(not(feature = "_mcxn"))]
+                const TX_DMA_REQUEST: $crate::dma::DmaRequest = $crate::dma::DmaRequest::[<Lpi2C $n Tx>];
+                #[cfg(not(feature = "_mcxn"))]
+                const RX_DMA_REQUEST: $crate::dma::DmaRequest = $crate::dma::DmaRequest::[<Lpi2C $n Rx>];
+                #[cfg(feature = "_mcxn")]
+                const FLEXCOMM_INDEX: usize = $n;
+                #[cfg(feature = "_mcxn")]
+                const FLEXCOMM: $crate::pac::lp_flexcomm::LpFlexcomm = $crate::pac::[<LP_FLEXCOMM $n>];
             }
 
             impl $crate::i2c::Instance for $crate::peripherals::[<LPI2C $n>] {
-                type Interrupt = $crate::interrupt::typelevel::[<LPI2C $n>];
+                type Interrupt = $crate::interrupt::typelevel::$irq;
             }
         }
     };
@@ -129,14 +191,18 @@ impl Mode for Async {}
 impl AsyncMode for Async {}
 
 /// DMA mode.
+#[cfg(not(feature = "_mcxn"))]
 pub struct Dma<'d> {
     tx_dma: DmaChannel<'d>,
     rx_dma: DmaChannel<'d>,
     rx_request: DmaRequest,
     tx_request: DmaRequest,
 }
+#[cfg(not(feature = "_mcxn"))]
 impl sealed::Sealed for Dma<'_> {}
+#[cfg(not(feature = "_mcxn"))]
 impl Mode for Dma<'_> {}
+#[cfg(not(feature = "_mcxn"))]
 impl AsyncMode for Dma<'_> {}
 
 #[doc(hidden)]
@@ -151,12 +217,10 @@ macro_rules! impl_lpi2c_pin {
                 self.set_pull($crate::gpio::Pull::Disabled);
                 self.set_slew_rate($crate::gpio::SlewRate::Fast.into());
                 self.set_drive_strength($crate::gpio::DriveStrength::Double.into());
-                self.set_function($crate::pac::port::Mux::$fn);
+                self.set_function($crate::gpio::Mux::$fn);
                 self.set_enable_input_buffer(true);
                 // I2C requires open-drain so multiple devices can share the bus.
-                self.pcr_reg().modify(|w| {
-                    w.set_ode(true);
-                });
+                self.set_open_drain($crate::gpio::OpenDrain::Yes);
             }
         }
     };

@@ -64,7 +64,7 @@ pub mod gdet;
 pub mod glikey;
 #[cfg(any(mcxa_gpio, mcx_n_gpio))]
 pub mod gpio;
-#[cfg(mcxa_lpi2c)]
+#[cfg(any(mcxa_lpi2c, mcx_n_lpi2c))]
 pub mod i2c;
 #[cfg(mcxa_i3c)]
 pub mod i3c;
@@ -89,7 +89,7 @@ pub mod rtc;
 pub mod rtc;
 #[cfg(mcxa_sgi)]
 pub mod sgi;
-#[cfg(mcxa_lpspi)]
+#[cfg(any(mcxa_lpspi, mcx_n_lpspi))]
 pub mod spi;
 #[cfg(mcxa_trng)]
 pub mod trng;

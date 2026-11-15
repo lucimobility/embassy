@@ -26,13 +26,22 @@ slew-rate control, so `set_drive_strength` and `set_slew_rate` leave them
 unchanged. N2xx is single-core; on dual-core N5xx/N9xx, CPU1 must remain held
 in reset.
 
-LPUART0-9 run in blocking and buffered (interrupt) modes; DMA and BBQ modes
-are not available on MCXN. Bind `LP_FLEXCOMMn` to the instance's handler. The
-functional clock is FRO12M through the 8-bit `FLEXCOMMCLKDIVn`
-(`clocks::periph_helpers::{LpuartClockSel, Div8}`), and MCXN's LPUART has no
-TXD/RXD swap. Each `LP_FLEXCOMMn` hosts LPUARTn, LPSPIn and LPI2Cn behind one
-`PSELID` personality; LPUART initialization resets the flexcomm and selects
-UART, so no other driver may use the same `n` at the same time.
+LPUART0-9, LPI2C0-9 (controller and target) and LPSPI0-9 (controller) use the
+MCXA drivers in blocking and interrupt-driven modes: buffered for LPUART,
+async for LPI2C and LPSPI. DMA modes, and LPUART's BBQ mode, are not available
+on MCXN. Bind `LP_FLEXCOMMn` to the instance's handler. The functional clock is
+FRO12M through the 8-bit `FLEXCOMMCLKDIVn`
+(`clocks::periph_helpers::{FlexcommClockSel, Div8}`), and MCXN's LPUART has no
+TXD/RXD swap.
+
+Each `LP_FLEXCOMMn` hosts LPUARTn, LPSPIn and LPI2Cn behind one `PSELID`
+personality, so only one of the three can be in use at a time. Constructing a
+driver claims the flexcomm for its personality. While a driver of another
+personality holds it, the constructor fails with
+`ClockError::FlexcommInUse(n)`, inside the driver's `ClockSetup` error, without
+touching the hardware. Dropping the driver releases the claim; for LPUART, that
+happens when both halves are dropped. The combined UART + I2C personality is
+not supported.
 
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for

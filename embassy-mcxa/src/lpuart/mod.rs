@@ -111,6 +111,9 @@ pub(crate) struct Info {
     pub(crate) regs: crate::pac::lpuart::Lpuart,
     pub(crate) int_disable: fn(),
     pub(crate) clock_disable: unsafe fn(),
+    /// `n` of the hosting `LP_FLEXCOMMn`, whose ownership is released with the peripheral.
+    #[cfg(feature = "_mcxn")]
+    pub(crate) flexcomm_index: usize,
 }
 
 unsafe impl Sync for Info {}
@@ -180,6 +183,8 @@ macro_rules! impl_lpuart_instance {
                         regs: $crate::pac::[<LPUART $n>],
                         int_disable: $crate::interrupt::typelevel::$irq::disable,
                         clock_disable: $crate::clocks::disable::<$crate::peripherals::[<LPUART $n>]>,
+                        #[cfg(feature = "_mcxn")]
+                        flexcomm_index: $n,
                     };
                     &INFO
                 }
@@ -770,6 +775,9 @@ fn disable_peripheral(info: &'static Info) {
     unsafe {
         (info.clock_disable)();
     }
+
+    #[cfg(feature = "_mcxn")]
+    crate::clocks::periph_helpers::release_flexcomm(info.flexcomm_index, crate::pac::lp_flexcomm::Persel::Uart);
 }
 
 impl<M: Mode> Drop for LpuartTx<'_, M> {
@@ -847,7 +855,7 @@ impl<'a, M: Mode> Lpuart<'a, M> {
         // The LPUART registers are unreachable until the hosting LP_FLEXCOMM
         // selects its UART personality.
         #[cfg(feature = "_mcxn")]
-        let parts = unsafe {
+        let (parts, owner) = unsafe {
             crate::clocks::periph_helpers::enable_flexcomm::<T>(
                 T::FLEXCOMM_INDEX,
                 T::FLEXCOMM,
@@ -869,6 +877,10 @@ impl<'a, M: Mode> Lpuart<'a, M> {
         configure_flow_control(T::info(), enable_tx_cts, enable_rx_rts, &config);
         configure_bit_order(T::info(), config.msb_first);
         enable_transceiver(T::info(), enable_tx, enable_rx);
+
+        // Held until `disable_peripheral` runs for the last dropped half.
+        #[cfg(feature = "_mcxn")]
+        owner.forget();
 
         Ok(parts.wake_guard)
     }

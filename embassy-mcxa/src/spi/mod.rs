@@ -3,7 +3,9 @@ use embassy_hal_internal::PeripheralType;
 use maitake_sync::WaitCell;
 
 use crate::clocks::Gate;
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::LpspiConfig;
+#[cfg(not(feature = "_mcxn"))]
 use crate::dma::{DmaChannel, DmaRequest};
 use crate::gpio::GpioPin;
 use crate::{interrupt, pac};
@@ -16,15 +18,60 @@ pub(crate) mod sealed {
     pub trait SealedSpiPin<Instance> {}
 }
 
-pub(crate) trait SealedInstance: Gate<MrccPeriphConfig = LpspiConfig> {
+/// The family clock gate of an LPSPI instance.
+#[cfg(not(feature = "_mcxn"))]
+pub(crate) trait InstanceGate: Gate<MrccPeriphConfig = LpspiConfig> {}
+#[cfg(not(feature = "_mcxn"))]
+impl<T: Gate<MrccPeriphConfig = LpspiConfig>> InstanceGate for T {}
+/// The family clock gate of an LPSPI instance.
+#[cfg(feature = "_mcxn")]
+pub(crate) trait InstanceGate: Gate {}
+#[cfg(feature = "_mcxn")]
+impl<T: Gate> InstanceGate for T {}
+
+pub(crate) trait SealedInstance: InstanceGate {
     fn info() -> &'static Info;
 
     /// Clock instance
+    #[cfg(not(feature = "_mcxn"))]
     const CLOCK_INSTANCE: crate::clocks::periph_helpers::LpspiInstance;
     const PERF_INT_INCR: fn();
     const PERF_INT_WAKE_INCR: fn();
+    #[cfg(not(feature = "_mcxn"))]
     const TX_DMA_REQUEST: DmaRequest;
+    #[cfg(not(feature = "_mcxn"))]
     const RX_DMA_REQUEST: DmaRequest;
+    /// `n` of the `LP_FLEXCOMMn` that hosts this LPSPI.
+    #[cfg(feature = "_mcxn")]
+    const FLEXCOMM_INDEX: usize;
+    /// The hosting `LP_FLEXCOMMn`, for `PSELID`.
+    #[cfg(feature = "_mcxn")]
+    const FLEXCOMM: pac::lp_flexcomm::LpFlexcomm;
+}
+
+/// Claim and bring up the `LP_FLEXCOMMn` hosting `T` in its Spi personality.
+#[cfg(feature = "_mcxn")]
+pub(crate) fn enable_flexcomm<T: Instance>(
+    source: crate::clocks::periph_helpers::FlexcommClockSel,
+    div: crate::clocks::periph_helpers::Div8,
+) -> Result<
+    (
+        crate::clocks::periph_helpers::PreEnableParts,
+        crate::clocks::periph_helpers::FlexcommOwner,
+    ),
+    crate::clocks::ClockError,
+> {
+    // SAFETY: `T` is the only LPSPI singleton for this flexcomm, and the
+    // drivers that own it hold the `Peri<T>` exclusively.
+    unsafe {
+        crate::clocks::periph_helpers::enable_flexcomm::<T>(
+            T::FLEXCOMM_INDEX,
+            T::FLEXCOMM,
+            pac::lp_flexcomm::Persel::Spi,
+            source,
+            div,
+        )
+    }
 }
 
 /// SPI Instance
@@ -58,6 +105,14 @@ unsafe impl Sync for Info {}
 macro_rules! impl_lpspi_instance {
     ($n:expr) => {
         pastey::paste! {
+            #[cfg(not(feature = "_mcxn"))]
+            $crate::impl_lpspi_instance!($n, [<LPSPI $n>]);
+            #[cfg(feature = "_mcxn")]
+            $crate::impl_lpspi_instance!($n, [<LP_FLEXCOMM $n>]);
+        }
+    };
+    ($n:expr, $irq:ident) => {
+        pastey::paste! {
             impl $crate::spi::SealedInstance for $crate::peripherals::[<LPSPI $n>] {
                 fn info() -> &'static $crate::spi::Info {
                     static INFO: $crate::spi::Info = $crate::spi::Info {
@@ -67,16 +122,23 @@ macro_rules! impl_lpspi_instance {
                     &INFO
                 }
 
+                #[cfg(not(feature = "_mcxn"))]
                 const CLOCK_INSTANCE: $crate::clocks::periph_helpers::LpspiInstance
                     = $crate::clocks::periph_helpers::LpspiInstance::[<Lpspi $n>];
                 const PERF_INT_INCR: fn() = $crate::perf_counters::[<incr_interrupt_spi $n>];
                 const PERF_INT_WAKE_INCR: fn() = $crate::perf_counters::[<incr_interrupt_spi $n _wake>];
-                const TX_DMA_REQUEST: DmaRequest = DmaRequest::[<Lpspi $n Tx>];
-                const RX_DMA_REQUEST: DmaRequest = DmaRequest::[<Lpspi $n Rx>];
+                #[cfg(not(feature = "_mcxn"))]
+                const TX_DMA_REQUEST: $crate::dma::DmaRequest = $crate::dma::DmaRequest::[<Lpspi $n Tx>];
+                #[cfg(not(feature = "_mcxn"))]
+                const RX_DMA_REQUEST: $crate::dma::DmaRequest = $crate::dma::DmaRequest::[<Lpspi $n Rx>];
+                #[cfg(feature = "_mcxn")]
+                const FLEXCOMM_INDEX: usize = $n;
+                #[cfg(feature = "_mcxn")]
+                const FLEXCOMM: $crate::pac::lp_flexcomm::LpFlexcomm = $crate::pac::[<LP_FLEXCOMM $n>];
             }
 
             impl $crate::spi::Instance for $crate::peripherals::[<LPSPI $n>] {
-                type Interrupt = $crate::interrupt::typelevel::[<LPSPI $n>];
+                type Interrupt = $crate::interrupt::typelevel::$irq;
             }
         }
     };
@@ -144,14 +206,18 @@ impl Mode for Async {}
 impl AsyncMode for Async {}
 
 /// DMA mode.
+#[cfg(not(feature = "_mcxn"))]
 pub struct Dma<'d> {
     tx_dma: DmaChannel<'d>,
     rx_dma: DmaChannel<'d>,
     rx_request: DmaRequest,
     tx_request: DmaRequest,
 }
+#[cfg(not(feature = "_mcxn"))]
 impl sealed::Sealed for Dma<'_> {}
+#[cfg(not(feature = "_mcxn"))]
 impl Mode for Dma<'_> {}
+#[cfg(not(feature = "_mcxn"))]
 impl AsyncMode for Dma<'_> {}
 
 #[doc(hidden)]
@@ -166,7 +232,7 @@ macro_rules! impl_spi_pin {
                 self.set_pull($crate::gpio::Pull::Disabled);
                 self.set_slew_rate($crate::gpio::SlewRate::Fast.into());
                 self.set_drive_strength($crate::gpio::DriveStrength::Double.into());
-                self.set_function($crate::pac::port::Mux::$fn);
+                self.set_function($crate::gpio::Mux::$fn);
                 self.set_enable_input_buffer(true);
             }
         }

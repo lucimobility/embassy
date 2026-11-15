@@ -91,6 +91,9 @@ pub enum ClockError {
     Timeout(ClockPhase),
     /// A register readback did not match the supported profile or required state.
     InvalidReadback(ClockPhase),
+    /// `LP_FLEXCOMMn` is owned by a driver of another personality (LPUARTn,
+    /// LPSPIn or LPI2Cn). Contains `n`.
+    FlexcommInUse(u8),
 }
 
 impl core::fmt::Display for ClockError {
@@ -101,6 +104,7 @@ impl core::fmt::Display for ClockError {
             Self::OtherCoreActive => f.write_str("CPU1 must be held in reset"),
             Self::Timeout(phase) => write!(f, "timed out during {phase}"),
             Self::InvalidReadback(phase) => write!(f, "invalid readback during {phase}"),
+            Self::FlexcommInUse(n) => write!(f, "LP_FLEXCOMM{n} is in use by another personality"),
         }
     }
 }
@@ -326,8 +330,11 @@ pub(crate) fn enable_ostimer_clock() -> Result<(), ClockError> {
 
 /// Peripheral functional-clock selection for MCXN.
 pub mod periph_helpers {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
     use super::{ClockError, ClockPhase, Gate, wait};
     use crate::pac;
+    use crate::pac::lp_flexcomm::Persel;
 
     /// Frequency and sleep requirements of a peripheral's functional clock.
     pub struct PreEnableParts {
@@ -337,18 +344,19 @@ pub mod periph_helpers {
         pub wake_guard: Option<super::WakeGuard>,
     }
 
-    /// LPUART functional clock source (`FCCLKSELn`).
+    /// `LP_FLEXCOMMn` functional clock source (`FCCLKSELn`), shared by the
+    /// LPUART, LPSPI and LPI2C personalities.
     ///
     /// Only sources that the fixed FRO12 profile keeps running are offered.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[non_exhaustive]
-    pub enum LpuartClockSel {
+    pub enum FlexcommClockSel {
         /// FRO 12 MHz.
         Fro12m,
     }
 
-    impl LpuartClockSel {
+    impl FlexcommClockSel {
         const fn sel_bits(self) -> u8 {
             match self {
                 Self::Fro12m => 2,
@@ -361,6 +369,13 @@ pub mod periph_helpers {
             }
         }
     }
+
+    /// LPUART functional clock source.
+    pub type LpuartClockSel = FlexcommClockSel;
+    /// LPI2C functional clock source.
+    pub type Lpi2cClockSel = FlexcommClockSel;
+    /// LPSPI functional clock source.
+    pub type LpspiClockSel = FlexcommClockSel;
 
     /// An 8-bit SYSCON clock divider: divides the source by `n + 1`.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -400,23 +415,80 @@ pub mod periph_helpers {
         }
     }
 
-    /// Bring up `LP_FLEXCOMMn` with the given personality.
+    /// Number of `LP_FLEXCOMMn` slots tracked for ownership.
+    const FLEXCOMM_COUNT: usize = 10;
+
+    /// The personality (`PSELID.PERSEL` bits) that owns each `LP_FLEXCOMMn`;
+    /// 0 when free.
+    ///
+    /// `LPUARTn`, `LPSPIn` and `LPI2Cn` are separate singletons over one block,
+    /// so ownership is arbitrated here rather than by the type system. A claim
+    /// by the personality that already holds the slot succeeds: the singleton
+    /// for that personality is unique, so the holder is the same peripheral
+    /// (re-initialized after a leaked driver, or by a controller/target pair
+    /// constructed one after the other).
+    static FLEXCOMM_OWNER: [AtomicU8; FLEXCOMM_COUNT] = [const { AtomicU8::new(0) }; FLEXCOMM_COUNT];
+
+    fn claim_flexcomm(index: usize, persel: Persel) -> Result<(), ClockError> {
+        let bits = persel.to_bits();
+        match FLEXCOMM_OWNER[index].compare_exchange(0, bits, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            Err(owner) if owner == bits => Ok(()),
+            Err(_) => Err(ClockError::FlexcommInUse(index as u8)),
+        }
+    }
+
+    /// Release `LP_FLEXCOMMn` if `persel` owns it.
+    pub(crate) fn release_flexcomm(index: usize, persel: Persel) {
+        let _ = FLEXCOMM_OWNER[index].compare_exchange(persel.to_bits(), 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    /// Ownership of an `LP_FLEXCOMMn` personality, released on drop.
+    pub(crate) struct FlexcommOwner {
+        index: u8,
+        persel: Persel,
+    }
+
+    impl FlexcommOwner {
+        /// Keep the claim past this value's lifetime; the caller releases it
+        /// with [`release_flexcomm`].
+        pub(crate) fn forget(self) {
+            core::mem::forget(self);
+        }
+    }
+
+    impl Drop for FlexcommOwner {
+        fn drop(&mut self) {
+            release_flexcomm(self.index as usize, self.persel);
+        }
+    }
+
+    /// Claim `LP_FLEXCOMMn` for `persel` and bring it up.
     ///
     /// RM 66.2.4: the clock source and divider are programmed while the bus
     /// clock is gated, then the block is reset and `PSELID.PERSEL` is written
     /// before any register of the selected sub-block is accessed. The reset also
     /// clears any personality a previous owner selected.
     ///
+    /// Fails with [`ClockError::FlexcommInUse`], without touching the hardware,
+    /// if a driver of another personality owns the block.
+    ///
     /// # Safety
     ///
-    /// No other driver may own `LP_FLEXCOMMn`, under any personality.
+    /// No other driver of the same personality may be using `LP_FLEXCOMMn`.
     pub(crate) unsafe fn enable_flexcomm<G: Gate>(
         index: usize,
         flexcomm: pac::lp_flexcomm::LpFlexcomm,
-        persel: pac::lp_flexcomm::Persel,
-        source: LpuartClockSel,
+        persel: Persel,
+        source: FlexcommClockSel,
         div: Div8,
-    ) -> Result<PreEnableParts, ClockError> {
+    ) -> Result<(PreEnableParts, FlexcommOwner), ClockError> {
+        claim_flexcomm(index, persel)?;
+        let owner = FlexcommOwner {
+            index: index as u8,
+            persel,
+        };
+
         let syscon = pac::SYSCON0;
         unsafe { G::disable()? };
 
@@ -440,10 +512,13 @@ pub mod periph_helpers {
             return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
         }
 
-        Ok(PreEnableParts {
-            freq: source.freq() / div.into_divisor(),
-            wake_guard: None,
-        })
+        Ok((
+            PreEnableParts {
+                freq: source.freq() / div.into_divisor(),
+                wake_guard: None,
+            },
+            owner,
+        ))
     }
 }
 

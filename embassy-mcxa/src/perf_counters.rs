@@ -186,6 +186,26 @@ define_counters!(
     interrupt_i2c3_wake,
     interrupt_i2c4,
     interrupt_i2c4_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_i2c5,
+    #[cfg(feature = "_mcxn")]
+    interrupt_i2c5_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_i2c6,
+    #[cfg(feature = "_mcxn")]
+    interrupt_i2c6_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_i2c7,
+    #[cfg(feature = "_mcxn")]
+    interrupt_i2c7_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_i2c8,
+    #[cfg(feature = "_mcxn")]
+    interrupt_i2c8_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_i2c9,
+    #[cfg(feature = "_mcxn")]
+    interrupt_i2c9_wake,
     interrupt_i3c0,
     interrupt_i3c0_wake,
     #[cfg(feature = "_mcxa5xx")]
@@ -236,22 +256,38 @@ define_counters!(
     interrupt_spi0_wake,
     interrupt_spi1,
     interrupt_spi1_wake,
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     interrupt_spi2,
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     interrupt_spi2_wake,
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     interrupt_spi3,
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     interrupt_spi3_wake,
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     interrupt_spi4,
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     interrupt_spi4_wake,
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     interrupt_spi5,
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     interrupt_spi5_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_spi6,
+    #[cfg(feature = "_mcxn")]
+    interrupt_spi6_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_spi7,
+    #[cfg(feature = "_mcxn")]
+    interrupt_spi7_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_spi8,
+    #[cfg(feature = "_mcxn")]
+    interrupt_spi8_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_spi9,
+    #[cfg(feature = "_mcxn")]
+    interrupt_spi9_wake,
     interrupt_trng0,
     interrupt_trng0_wake,
     interrupt_wwdt,

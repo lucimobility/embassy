@@ -1,7 +1,9 @@
 //! LPSPI Controller Driver.
 
 use core::marker::PhantomData;
+#[cfg(not(feature = "_mcxn"))]
 use core::mem::DropGuard;
+#[cfg(not(feature = "_mcxn"))]
 use core::sync::atomic::{Ordering, fence};
 
 use embassy_embedded_hal::SetConfig;
@@ -9,11 +11,20 @@ use embassy_hal_internal::Peri;
 pub use embedded_hal_1::spi::{MODE_0, MODE_1, MODE_2, MODE_3, Mode, Phase, Polarity};
 use nxp_pac::lpspi::{Pcspol, Pincfg, Prescale};
 
-use super::{Async, AsyncMode, Blocking, Dma, Info, Instance, Mode as IoMode, SckPin, SdiPin, SdoPin};
-use crate::clocks::periph_helpers::{Div4, LpspiClockSel, LpspiConfig};
-use crate::clocks::{ClockError, PoweredClock, WakeGuard, enable_and_reset};
+#[cfg(not(feature = "_mcxn"))]
+use super::Dma;
+use super::{Async, AsyncMode, Blocking, Info, Instance, Mode as IoMode, SckPin, SdiPin, SdoPin};
+#[cfg(not(feature = "_mcxn"))]
+use crate::clocks::PoweredClock;
+#[cfg(feature = "_mcxn")]
+use crate::clocks::periph_helpers::Div8;
+use crate::clocks::periph_helpers::LpspiClockSel;
+#[cfg(not(feature = "_mcxn"))]
+use crate::clocks::periph_helpers::{Div4, LpspiConfig};
+use crate::clocks::{ClockError, WakeGuard};
+#[cfg(not(feature = "_mcxn"))]
 use crate::dma::{Channel, DMA_MAX_TRANSFER_SIZE, DmaChannel, TransferOptions};
-use crate::gpio::AnyPin;
+use crate::gpio::{AnyPin, SealedPin};
 use crate::interrupt;
 use crate::interrupt::typelevel::Interrupt;
 
@@ -48,6 +59,7 @@ pub enum IoError {
     Other,
 }
 
+#[cfg(not(feature = "_mcxn"))]
 impl From<crate::dma::InvalidParameters> for IoError {
     fn from(_value: crate::dma::InvalidParameters) -> Self {
         IoError::Other
@@ -76,19 +88,31 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
 #[non_exhaustive]
 pub struct ClockConfig {
     /// Powered clock configuration
+    #[cfg(not(feature = "_mcxn"))]
     pub power: PoweredClock,
     /// LPSPI clock source
     pub source: LpspiClockSel,
     /// LPSPI pre-divider
+    #[cfg(not(feature = "_mcxn"))]
     pub div: Div4,
+    /// `FLEXCOMMCLKDIVn` divider
+    #[cfg(feature = "_mcxn")]
+    pub div: Div8,
 }
 
 impl Default for ClockConfig {
     fn default() -> Self {
         Self {
+            #[cfg(not(feature = "_mcxn"))]
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
+            #[cfg(not(feature = "_mcxn"))]
             source: LpspiClockSel::FroLfDiv,
+            #[cfg(not(feature = "_mcxn"))]
             div: const { Div4::no_div() },
+            #[cfg(feature = "_mcxn")]
+            source: LpspiClockSel::Fro12m,
+            #[cfg(feature = "_mcxn")]
+            div: Div8::no_div(),
         }
     }
 }
@@ -134,8 +158,12 @@ pub struct Spi<'d, M: IoMode> {
     _miso: Option<Peri<'d, AnyPin>>,
     _mosi: Option<Peri<'d, AnyPin>>,
     _freq: u32,
+    // Holds the DMA channels in DMA modes, which MCXN does not have yet.
+    #[cfg_attr(feature = "_mcxn", allow(dead_code))]
     mode: M,
     _wg: Option<WakeGuard>,
+    #[cfg(feature = "_mcxn")]
+    _flexcomm: crate::clocks::periph_helpers::FlexcommOwner,
     _phantom: PhantomData<&'d mut M>,
 }
 
@@ -148,17 +176,38 @@ impl<'d, M: IoMode> Spi<'d, M> {
         config: Config,
         mode: M,
     ) -> Result<Self, SetupError> {
-        let ClockConfig { power, source, div } = config.clock_config;
-
         // Enable clocks
-        let conf = LpspiConfig {
-            power,
-            source,
-            div,
-            instance: T::CLOCK_INSTANCE,
+        #[cfg(not(feature = "_mcxn"))]
+        let enabled = {
+            let ClockConfig { power, source, div } = config.clock_config;
+            let conf = LpspiConfig {
+                power,
+                source,
+                div,
+                instance: T::CLOCK_INSTANCE,
+            };
+            unsafe { crate::clocks::enable_and_reset::<T>(&conf) }
         };
-
-        let parts = unsafe { enable_and_reset::<T>(&conf).map_err(SetupError::ClockSetup)? };
+        // The LPSPI registers are unreachable until the hosting
+        // LP_FLEXCOMM selects this personality.
+        #[cfg(feature = "_mcxn")]
+        let enabled = {
+            let ClockConfig { source, div } = config.clock_config;
+            super::enable_flexcomm::<T>(source, div)
+        };
+        // The constructors mux the pins before this point; release them if
+        // the peripheral cannot be brought up.
+        let enabled = enabled.map_err(|e| {
+            _sck.set_as_disabled();
+            for pin in [&_mosi, &_miso].into_iter().flatten() {
+                pin.set_as_disabled();
+            }
+            SetupError::ClockSetup(e)
+        })?;
+        #[cfg(not(feature = "_mcxn"))]
+        let parts = enabled;
+        #[cfg(feature = "_mcxn")]
+        let (parts, flexcomm) = enabled;
 
         let mut inst = Self {
             info: T::info(),
@@ -168,6 +217,8 @@ impl<'d, M: IoMode> Spi<'d, M> {
             mode,
             _freq: parts.freq,
             _wg: parts.wake_guard,
+            #[cfg(feature = "_mcxn")]
+            _flexcomm: flexcomm,
             _phantom: PhantomData,
         };
 
@@ -503,6 +554,7 @@ impl<'d> Spi<'d, Async> {
     }
 }
 
+#[cfg(not(feature = "_mcxn"))]
 impl<'d> Spi<'d, Dma<'d>> {
     /// Create a SPI driver in async mode.
     pub fn new_async_with_dma<T: Instance>(
@@ -1112,6 +1164,7 @@ impl<'d> AsyncEngine for Spi<'d, Async> {
     }
 }
 
+#[cfg(not(feature = "_mcxn"))]
 impl<'d> AsyncEngine for Spi<'d, Dma<'d>> {
     async fn async_read_internal(&mut self, data: &mut [u8]) -> Result<(), IoError> {
         if data.is_empty() {

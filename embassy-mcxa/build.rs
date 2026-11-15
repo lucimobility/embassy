@@ -90,6 +90,8 @@ fn main() {
     }
     generated.push(generate_instance_calls());
     generated.push(generate_lpuart_pin_impls());
+    generated.push(generate_lpi2c_pin_impls());
+    generated.push(generate_spi_pin_impls());
     if is_mcxn() {
         generated.push(generate_mcxn_pcr_dispatch());
         generated.push(generate_mcxn_gpio_clock_enable());
@@ -100,9 +102,7 @@ fn main() {
             generate_adc_pin_impls(),
             generate_cmp_pin_impls(),
             generate_clkout_impls(),
-            generate_lpi2c_pin_impls(),
             generate_i3c_pin_impls(),
-            generate_spi_pin_impls(),
             generate_ctimer_pin_impls(),
             generate_flexspi_pin_impls(),
             generate_dac_pin_impls(),
@@ -238,6 +238,8 @@ fn generate_cc_gates() -> TokenStream {
             && !(is_numbered(peripheral.name, "GPIO")
                 || is_numbered(peripheral.name, "PORT")
                 || is_numbered(peripheral.name, "LPUART")
+                || is_numbered(peripheral.name, "LPI2C")
+                || is_numbered(peripheral.name, "LPSPI")
                 || peripheral.name == "OSTIMER0")
         {
             continue;
@@ -314,7 +316,7 @@ fn generate_instance_calls() -> TokenStream {
         "adc", "cmp", "crc", "dac", "gpio", "trng", "wwdt", "ctimer", "lpi2c", "i3c", "lpuart", "lpspi", "flexspi",
         "can",
     ];
-    const MCXN_REQUIRES_INSTANCE: &[&str] = &["gpio", "lpuart"];
+    const MCXN_REQUIRES_INSTANCE: &[&str] = &["gpio", "lpuart", "lpi2c", "lpspi"];
     let requires_instance = if is_mcxn() {
         MCXN_REQUIRES_INSTANCE
     } else {
@@ -558,7 +560,9 @@ fn generate_lpi2c_pin_impls() -> TokenStream {
     for lpi2c in METADATA.peripherals.iter().filter(|p| is_numbered(p.name, "LPI2C")) {
         let lpi2c_name = format_ident!("{}", lpi2c.name);
         for signal in lpi2c.signals {
-            let signal_pin = format_ident!("{}Pin", ccase!(pascal, signal.name));
+            // MCXN names the active-low host request HREQ_B; MCXA names it HREQ.
+            let signal_name = signal.name.strip_suffix("_B").unwrap_or(signal.name);
+            let signal_pin = format_ident!("{}Pin", ccase!(pascal, signal_name));
             for pin in signal.pins {
                 let pin_name = format_ident!("{}", pin.pin);
                 let mux = format_ident!("Mux{}", pin.alt);
