@@ -72,7 +72,7 @@ pub mod i3c;
 pub mod inputmux;
 #[cfg(mcxa_lptmr)]
 pub mod lptmr;
-#[cfg(mcxa_lpuart)]
+#[cfg(any(mcxa_lpuart, mcx_n_lpuart))]
 pub mod lpuart;
 #[cfg(mcxa_mbc)]
 pub mod mbc;

@@ -220,9 +220,30 @@ pub(crate) trait Gate {
     /// An already asserted reset is incompatible with non-destructive enabling.
     fn enable() -> Result<(), ClockError>;
 
+    /// Gate the register clock off.
+    ///
+    /// # Safety
+    ///
+    /// No active user may access this peripheral while it is gated.
+    unsafe fn disable() -> Result<(), ClockError>;
+
+    /// Gate the clock, pulse the reset, then enable the clock.
+    ///
+    /// # Safety
+    ///
     /// No active user may own this peripheral while its reset is pulsed.
-    #[cfg(time_driver_ostimer)]
     unsafe fn initialize() -> Result<(), ClockError>;
+}
+
+/// Gate a peripheral's register clock off.
+///
+/// # Safety
+///
+/// No active user may access this peripheral while it is gated.
+pub(crate) unsafe fn disable<G: Gate>() {
+    // A gate that fails to clear within the polling budget leaves nothing
+    // further for a driver teardown path to do.
+    let _ = unsafe { G::disable() };
 }
 
 /// N resets are active-high, with clocks disabled for the reset pulse.
@@ -252,21 +273,27 @@ macro_rules! impl_mcxn_gate {
                 }
             }
 
-            #[cfg(time_driver_ostimer)]
-            unsafe fn initialize() -> Result<(), $crate::clocks::ClockError> {
+            unsafe fn disable() -> Result<(), $crate::clocks::ClockError> {
                 ::pastey::paste! {
                     let syscon = $crate::pac::SYSCON0;
                     let clock = syscon.$clk_reg();
+                    let mut mask = clock.read();
+                    mask.0 = 0;
+                    mask.[<set_ $clk_bit>](true);
+                    syscon.ahbclkctrlclr($group).write(|w| w.set_data(mask.0));
+                    $crate::clocks::wait($crate::clocks::ClockPhase::PeripheralGate,
+                        || !clock.read().$clk_bit())
+                }
+            }
+
+            unsafe fn initialize() -> Result<(), $crate::clocks::ClockError> {
+                ::pastey::paste! {
+                    let syscon = $crate::pac::SYSCON0;
                     let reset = syscon.$rst_reg();
-                    let mut clock_mask = clock.read();
-                    clock_mask.0 = 0;
-                    clock_mask.[<set_ $clk_bit>](true);
                     let mut reset_mask = reset.read();
                     reset_mask.0 = 0;
                     reset_mask.[<set_ $rst_bit>](true);
-                    syscon.ahbclkctrlclr($group).write(|w| w.set_data(clock_mask.0));
-                    $crate::clocks::wait($crate::clocks::ClockPhase::PeripheralGate,
-                        || !clock.read().$clk_bit())?;
+                    unsafe { <Self as $crate::clocks::Gate>::disable()? };
                     syscon.presetctrlset($group).write(|w| w.set_data(reset_mask.0));
                     $crate::clocks::wait($crate::clocks::ClockPhase::PeripheralReset,
                         || reset.read().$rst_bit())?;
@@ -296,3 +323,132 @@ pub(crate) fn enable_ostimer_clock() -> Result<(), ClockError> {
     }
     unsafe { <crate::peripherals::OSTIMER0 as Gate>::initialize() }
 }
+
+/// Peripheral functional-clock selection for MCXN.
+pub mod periph_helpers {
+    use super::{ClockError, ClockPhase, Gate, wait};
+    use crate::pac;
+
+    /// Frequency and sleep requirements of a peripheral's functional clock.
+    pub struct PreEnableParts {
+        /// The frequency fed into the peripheral after source selection and division.
+        pub freq: u32,
+        /// Always `None`: the MCXN clock profile has no deep-sleep support.
+        pub wake_guard: Option<super::WakeGuard>,
+    }
+
+    /// LPUART functional clock source (`FCCLKSELn`).
+    ///
+    /// Only sources that the fixed FRO12 profile keeps running are offered.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[non_exhaustive]
+    pub enum LpuartClockSel {
+        /// FRO 12 MHz.
+        Fro12m,
+    }
+
+    impl LpuartClockSel {
+        const fn sel_bits(self) -> u8 {
+            match self {
+                Self::Fro12m => 2,
+            }
+        }
+
+        const fn freq(self) -> u32 {
+            match self {
+                Self::Fro12m => 12_000_000,
+            }
+        }
+    }
+
+    /// An 8-bit SYSCON clock divider: divides the source by `n + 1`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    pub struct Div8(u8);
+
+    impl Div8 {
+        /// Divide by one, or no division.
+        pub const fn no_div() -> Self {
+            Self(0)
+        }
+
+        /// Store a "raw" divisor value that divides the source by `n + 1`.
+        pub const fn from_raw(n: u8) -> Self {
+            Self(n)
+        }
+
+        /// Store a divisor that divides the source by `n`, for `n` in `1..=256`.
+        pub const fn from_divisor(n: u16) -> Option<Self> {
+            if n == 0 || n > 256 {
+                None
+            } else {
+                Some(Self((n - 1) as u8))
+            }
+        }
+
+        /// Convert into "raw" bits form.
+        #[inline(always)]
+        pub const fn into_bits(self) -> u8 {
+            self.0
+        }
+
+        /// Convert into "divisor" form.
+        #[inline(always)]
+        pub const fn into_divisor(self) -> u32 {
+            self.0 as u32 + 1
+        }
+    }
+
+    /// Bring up `LP_FLEXCOMMn` with the given personality.
+    ///
+    /// RM 66.2.4: the clock source and divider are programmed while the bus
+    /// clock is gated, then the block is reset and `PSELID.PERSEL` is written
+    /// before any register of the selected sub-block is accessed. The reset also
+    /// clears any personality a previous owner selected.
+    ///
+    /// # Safety
+    ///
+    /// No other driver may own `LP_FLEXCOMMn`, under any personality.
+    pub(crate) unsafe fn enable_flexcomm<G: Gate>(
+        index: usize,
+        flexcomm: pac::lp_flexcomm::LpFlexcomm,
+        persel: pac::lp_flexcomm::Persel,
+        source: LpuartClockSel,
+        div: Div8,
+    ) -> Result<PreEnableParts, ClockError> {
+        let syscon = pac::SYSCON0;
+        unsafe { G::disable()? };
+
+        syscon.fcclksel(index).write(|w| w.set_sel(source.sel_bits().into()));
+        let clkdiv = syscon.flexcommclkdiv(index);
+        clkdiv.write(|w| {
+            w.set_div(div.into_bits());
+            w.set_halt(true);
+            w.set_reset(true);
+        });
+        clkdiv.write(|w| w.set_div(div.into_bits()));
+        wait(ClockPhase::PeripheralGate, || !clkdiv.read().unstab())?;
+        if syscon.fcclksel(index).read().sel().to_bits() != source.sel_bits() || clkdiv.read().div() != div.into_bits()
+        {
+            return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+        }
+
+        unsafe { G::initialize()? };
+        flexcomm.pselid().write(|w| w.set_persel(persel));
+        if flexcomm.pselid().read().persel() != persel {
+            return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+        }
+
+        Ok(PreEnableParts {
+            freq: source.freq() / div.into_divisor(),
+            wake_guard: None,
+        })
+    }
+}
+
+/// A token that keeps the core out of deep sleep.
+///
+/// The MCXN clock profile does not enter deep sleep, so no driver ever holds one.
+#[derive(Clone)]
+pub enum WakeGuard {}

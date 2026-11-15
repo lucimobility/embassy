@@ -12,7 +12,7 @@ use core::pin::pin;
 use embassy_hal_internal::{Peri, PeripheralType};
 use maitake_sync::WaitMap;
 
-use super::{AnyPin, Flex, GpioPin, Input, Mode, NoIrqBound, PinMux, Pull, SealedPin, sealed};
+use super::{AnyPin, Flex, GpioPin, Input, Mode, Mux, NoIrqBound, Pull, SealedPin, sealed};
 use crate::interrupt::typelevel::{Handler, Interrupt};
 use crate::pac::gpio::Irqc;
 
@@ -165,7 +165,7 @@ impl<'d> Flex<'d, Async> {
     where
         P: GpioPin + HasGpioInstance,
     {
-        pin.set_function(PinMux::Mux0);
+        pin.set_function(Mux::Mux0);
         unsafe {
             <P::Instance as Instance>::Interrupt::enable();
         }
@@ -183,7 +183,7 @@ impl<'d> Flex<'d, Async> {
     /// If an [`AnyPin`] is provided that was not constructed with [`PeriGpioExt::degrade_async`],
     /// it will return the error: [`NoIrqBound`].
     pub fn async_from_anypin(pin: Peri<'d, AnyPin>) -> Result<Self, NoIrqBound> {
-        pin.set_function(PinMux::Mux0);
+        pin.set_function(Mux::Mux0);
         if pin.irq_bound() {
             Ok(Self {
                 pin: pin.into(),

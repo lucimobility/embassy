@@ -6,23 +6,34 @@ use embassy_hal_internal::atomic_ring_buffer::RingBuffer;
 use embassy_hal_internal::{Peri, PeripheralType};
 use maitake_sync::WaitCell;
 
-use crate::clocks::periph_helpers::{Div4, LpuartClockSel, LpuartConfig};
-use crate::clocks::{ClockError, Gate, PoweredClock, WakeGuard, enable_and_reset};
+#[cfg(not(feature = "_mcxn"))]
+use crate::clocks::PoweredClock;
+#[cfg(feature = "_mcxn")]
+use crate::clocks::periph_helpers::Div8;
+use crate::clocks::periph_helpers::LpuartClockSel;
+#[cfg(not(feature = "_mcxn"))]
+use crate::clocks::periph_helpers::{Div4, LpuartConfig};
+use crate::clocks::{ClockError, Gate, WakeGuard};
+#[cfg(not(feature = "_mcxn"))]
 use crate::dma::DmaRequest;
 use crate::gpio::{AnyPin, SealedPin};
 use crate::interrupt;
 use crate::pac::lpuart::Idlecfg as IdleConfig;
 
+#[cfg(not(feature = "_mcxn"))]
 pub(crate) mod bbq;
 mod blocking;
 mod buffered;
+#[cfg(not(feature = "_mcxn"))]
 mod dma;
 
+#[cfg(not(feature = "_mcxn"))]
 pub use bbq::{
     BbqConfig, BbqError, BbqHalfParts, BbqInterruptHandler, BbqParts, BbqRxMode, LpuartBbq, LpuartBbqRx, LpuartBbqTx,
 };
 pub use blocking::Blocking;
 pub use buffered::{Buffered, BufferedInterruptHandler};
+#[cfg(not(feature = "_mcxn"))]
 pub use dma::{Dma, RingBufferedLpuartRx};
 
 mod sealed {
@@ -99,7 +110,7 @@ impl State {
 pub(crate) struct Info {
     pub(crate) regs: crate::pac::lpuart::Lpuart,
     pub(crate) int_disable: fn(),
-    pub(crate) mrcc_disable: unsafe fn(),
+    pub(crate) clock_disable: unsafe fn(),
 }
 
 unsafe impl Sync for Info {}
@@ -111,13 +122,33 @@ impl Info {
     }
 }
 
-pub(crate) trait SealedInstance: Gate<MrccPeriphConfig = LpuartConfig> {
+/// The family clock gate of an LPUART instance.
+#[cfg(not(feature = "_mcxn"))]
+pub(crate) trait InstanceGate: Gate<MrccPeriphConfig = LpuartConfig> {}
+#[cfg(not(feature = "_mcxn"))]
+impl<T: Gate<MrccPeriphConfig = LpuartConfig>> InstanceGate for T {}
+/// The family clock gate of an LPUART instance.
+#[cfg(feature = "_mcxn")]
+pub(crate) trait InstanceGate: Gate {}
+#[cfg(feature = "_mcxn")]
+impl<T: Gate> InstanceGate for T {}
+
+pub(crate) trait SealedInstance: InstanceGate {
     fn info() -> &'static Info;
     fn state() -> &'static State;
 
+    #[cfg(not(feature = "_mcxn"))]
     const CLOCK_INSTANCE: crate::clocks::periph_helpers::LpuartInstance;
+    #[cfg(not(feature = "_mcxn"))]
     const TX_DMA_REQUEST: DmaRequest;
+    #[cfg(not(feature = "_mcxn"))]
     const RX_DMA_REQUEST: DmaRequest;
+    /// `n` of the `LP_FLEXCOMMn` that hosts this LPUART.
+    #[cfg(feature = "_mcxn")]
+    const FLEXCOMM_INDEX: usize;
+    /// The hosting `LP_FLEXCOMMn`, for `PSELID`.
+    #[cfg(feature = "_mcxn")]
+    const FLEXCOMM: crate::pac::lp_flexcomm::LpFlexcomm;
     const PERF_INT_INCR: fn();
     const PERF_INT_WAKE_INCR: fn();
 }
@@ -133,14 +164,22 @@ pub trait Instance: SealedInstance + PeripheralType + 'static + Send {
 macro_rules! impl_lpuart_instance {
     ($n:expr) => {
         pastey::paste! {
+            #[cfg(not(feature = "_mcxn"))]
+            $crate::impl_lpuart_instance!($n, [<LPUART $n>]);
+            #[cfg(feature = "_mcxn")]
+            $crate::impl_lpuart_instance!($n, [<LP_FLEXCOMM $n>]);
+        }
+    };
+    ($n:expr, $irq:ident) => {
+        pastey::paste! {
             impl $crate::lpuart::SealedInstance for $crate::peripherals::[<LPUART $n>] {
                 fn info() -> &'static $crate::lpuart::Info {
                     use $crate::interrupt::typelevel::Interrupt;
 
                     static INFO: $crate::lpuart::Info = $crate::lpuart::Info {
                         regs: $crate::pac::[<LPUART $n>],
-                        int_disable: $crate::interrupt::typelevel::[<LPUART $n>]::disable,
-                        mrcc_disable: $crate::clocks::disable::<$crate::peripherals::[<LPUART $n>]>,
+                        int_disable: $crate::interrupt::typelevel::$irq::disable,
+                        clock_disable: $crate::clocks::disable::<$crate::peripherals::[<LPUART $n>]>,
                     };
                     &INFO
                 }
@@ -150,18 +189,26 @@ macro_rules! impl_lpuart_instance {
                     &STATE
                 }
 
+                #[cfg(not(feature = "_mcxn"))]
                 const CLOCK_INSTANCE: $crate::clocks::periph_helpers::LpuartInstance
                     = $crate::clocks::periph_helpers::LpuartInstance::[<Lpuart $n>];
-                const TX_DMA_REQUEST: DmaRequest = DmaRequest::[<Lpuart $n Tx>];
-                const RX_DMA_REQUEST: DmaRequest = DmaRequest::[<Lpuart $n Rx>];
+                #[cfg(not(feature = "_mcxn"))]
+                const TX_DMA_REQUEST: $crate::dma::DmaRequest = $crate::dma::DmaRequest::[<Lpuart $n Tx>];
+                #[cfg(not(feature = "_mcxn"))]
+                const RX_DMA_REQUEST: $crate::dma::DmaRequest = $crate::dma::DmaRequest::[<Lpuart $n Rx>];
+                #[cfg(feature = "_mcxn")]
+                const FLEXCOMM_INDEX: usize = $n;
+                #[cfg(feature = "_mcxn")]
+                const FLEXCOMM: $crate::pac::lp_flexcomm::LpFlexcomm = $crate::pac::[<LP_FLEXCOMM $n>];
                 const PERF_INT_INCR: fn() = $crate::perf_counters::[<incr_interrupt_lpuart $n>];
                 const PERF_INT_WAKE_INCR: fn() = $crate::perf_counters::[<incr_interrupt_lpuart $n _wake>];
             }
 
             impl $crate::lpuart::Instance for $crate::peripherals::[<LPUART $n>] {
-                type Interrupt = $crate::interrupt::typelevel::[<LPUART $n>];
+                type Interrupt = $crate::interrupt::typelevel::$irq;
             }
 
+            #[cfg(not(feature = "_mcxn"))]
             $crate::impl_lpuart_bbq_instance!($n);
         }
     };
@@ -227,6 +274,7 @@ fn configure_control_settings(info: &'static Info, config: &Config) {
         // gating is used, or if the device never goes to deep sleep at all (e.g.
         // in WfeUngated configuration). For now, let's not touch this unless we
         // actually need to, e.g. *forcing* the lpuart to sleep!
+        #[cfg(not(feature = "_mcxn"))]
         w.set_dozeen(false);
 
         // Data bits configuration
@@ -246,6 +294,7 @@ fn configure_control_settings(info: &'static Info, config: &Config) {
         w.set_ilt(config.rx_idle_type);
 
         // Swap TXD/RXD if configured
+        #[cfg(not(feature = "_mcxn"))]
         if config.swap_txd_rxd {
             w.set_swap(true);
         } else {
@@ -403,25 +452,25 @@ fn has_rx_data_pending(info: &'static Info) -> bool {
 impl<T: SealedPin> sealed::Sealed for T {}
 
 pub trait TxPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
-    const MUX: crate::pac::port::Mux;
+    const MUX: crate::gpio::Mux;
     /// convert the pin to appropriate function for Lpuart Tx  usage
     fn as_tx(&self);
 }
 
 pub trait RxPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
-    const MUX: crate::pac::port::Mux;
+    const MUX: crate::gpio::Mux;
     /// convert the pin to appropriate function for Lpuart Rx  usage
     fn as_rx(&self);
 }
 
 pub trait CtsPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
-    const MUX: crate::pac::port::Mux;
+    const MUX: crate::gpio::Mux;
     /// convert the pin to appropriate function for Lpuart Cts usage
     fn as_cts(&self);
 }
 
 pub trait RtsPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
-    const MUX: crate::pac::port::Mux;
+    const MUX: crate::gpio::Mux;
     /// convert the pin to appropriate function for Lpuart Rts usage
     fn as_rts(&self);
 }
@@ -431,7 +480,7 @@ pub trait RtsPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
 macro_rules! impl_lpuart_pin {
     ($inst:ident, $pin:ident, $alt:ident, TXD) => {
         impl $crate::lpuart::TxPin<$crate::peripherals::$inst> for $crate::peripherals::$pin {
-            const MUX: $crate::pac::port::Mux = $crate::pac::port::Mux::$alt;
+            const MUX: $crate::gpio::Mux = $crate::gpio::Mux::$alt;
             fn as_tx(&self) {
                 use $crate::gpio::SealedPin;
                 self.set_pull($crate::gpio::Pull::Disabled);
@@ -444,7 +493,7 @@ macro_rules! impl_lpuart_pin {
     };
     ($inst:ident, $pin:ident, $alt:ident, RXD) => {
         impl $crate::lpuart::RxPin<$crate::peripherals::$inst> for $crate::peripherals::$pin {
-            const MUX: $crate::pac::port::Mux = $crate::pac::port::Mux::$alt;
+            const MUX: $crate::gpio::Mux = $crate::gpio::Mux::$alt;
             fn as_rx(&self) {
                 use $crate::gpio::SealedPin;
                 self.set_pull($crate::gpio::Pull::Disabled);
@@ -455,7 +504,7 @@ macro_rules! impl_lpuart_pin {
     };
     ($inst:ident, $pin:ident, $alt:ident, CTS_B) => {
         impl $crate::lpuart::CtsPin<$crate::peripherals::$inst> for $crate::peripherals::$pin {
-            const MUX: $crate::pac::port::Mux = $crate::pac::port::Mux::$alt;
+            const MUX: $crate::gpio::Mux = $crate::gpio::Mux::$alt;
             fn as_cts(&self) {
                 use $crate::gpio::SealedPin;
                 self.set_pull($crate::gpio::Pull::Disabled);
@@ -466,7 +515,7 @@ macro_rules! impl_lpuart_pin {
     };
     ($inst:ident, $pin:ident, $alt:ident, RTS_B) => {
         impl $crate::lpuart::RtsPin<$crate::peripherals::$inst> for $crate::peripherals::$pin {
-            const MUX: $crate::pac::port::Mux = $crate::pac::port::Mux::$alt;
+            const MUX: $crate::gpio::Mux = $crate::gpio::Mux::$alt;
             fn as_rts(&self) {
                 use $crate::gpio::SealedPin;
                 self.set_pull($crate::gpio::Pull::Disabled);
@@ -511,6 +560,7 @@ pub enum Error {
     Other,
 }
 
+#[cfg(not(feature = "_mcxn"))]
 impl From<crate::dma::InvalidParameters> for Error {
     fn from(_value: crate::dma::InvalidParameters) -> Self {
         Error::Other
@@ -549,11 +599,16 @@ impl core::error::Error for Error {}
 #[derive(Clone, Copy)]
 pub struct Config {
     /// Power state required for this peripheral
+    #[cfg(not(feature = "_mcxn"))]
     pub power: PoweredClock,
     /// Clock source
     pub source: LpuartClockSel,
     /// Clock divisor
+    #[cfg(not(feature = "_mcxn"))]
     pub div: Div4,
+    /// Clock divisor
+    #[cfg(feature = "_mcxn")]
+    pub div: Div8,
     /// Baud rate in bits per second
     pub baudrate_bps: u32,
     /// Parity: `None` disables it, `Some(false)` selects even parity, and
@@ -580,7 +635,8 @@ pub struct Config {
     pub rx_idle_type: bool,
     /// RX IDLE configuration
     pub rx_idle_config: IdleConfig,
-    /// Swap TXD and RXD pins
+    /// Swap TXD and RXD pins. MCXN's LPUART has no pin swap.
+    #[cfg(not(feature = "_mcxn"))]
     pub swap_txd_rxd: bool,
 }
 
@@ -598,10 +654,18 @@ impl Default for Config {
             tx_cts_config: false,
             rx_idle_type: false,
             rx_idle_config: IdleConfig::Idle1,
+            #[cfg(not(feature = "_mcxn"))]
             swap_txd_rxd: false,
+            #[cfg(not(feature = "_mcxn"))]
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
+            #[cfg(not(feature = "_mcxn"))]
             source: LpuartClockSel::FroLfDiv,
+            #[cfg(not(feature = "_mcxn"))]
             div: Div4::no_div(),
+            #[cfg(feature = "_mcxn")]
+            source: LpuartClockSel::Fro12m,
+            #[cfg(feature = "_mcxn")]
+            div: Div8::no_div(),
         }
     }
 }
@@ -622,6 +686,7 @@ struct TxPins<'a> {
 }
 
 impl<'a> TxPins<'a> {
+    #[cfg(not(feature = "_mcxn"))]
     fn take(self) -> (Peri<'a, AnyPin>, Option<Peri<'a, AnyPin>>) {
         unsafe {
             let tx_pin = self.tx_pin.clone_unchecked();
@@ -638,6 +703,7 @@ struct RxPins<'a> {
 }
 
 impl<'a> RxPins<'a> {
+    #[cfg(not(feature = "_mcxn"))]
     fn take(self) -> (Peri<'a, AnyPin>, Option<Peri<'a, AnyPin>>) {
         unsafe {
             let rx_pin = self.rx_pin.clone_unchecked();
@@ -670,6 +736,8 @@ impl Drop for RxPins<'_> {
 pub struct LpuartTx<'a, M: Mode> {
     info: &'static Info,
     state: &'static State,
+    // Holds the DMA channels in DMA modes, which MCXN does not have yet.
+    #[cfg_attr(feature = "_mcxn", allow(dead_code))]
     mode: M,
     _tx_pins: TxPins<'a>,
     _wg: Option<WakeGuard>,
@@ -680,6 +748,8 @@ pub struct LpuartTx<'a, M: Mode> {
 pub struct LpuartRx<'a, M: Mode> {
     info: &'static Info,
     state: &'static State,
+    // Holds the DMA channels in DMA modes, which MCXN does not have yet.
+    #[cfg_attr(feature = "_mcxn", allow(dead_code))]
     mode: M,
     _rx_pins: RxPins<'a>,
     _wg: Option<WakeGuard>,
@@ -696,9 +766,9 @@ fn disable_peripheral(info: &'static Info) {
     // Disable the module - clear all CTRL register bits
     info.regs().ctrl().write(|w| w.0 = 0);
 
-    // Disable at the MRCC level
+    // Gate the peripheral clock
     unsafe {
-        (info.mrcc_disable)();
+        (info.clock_disable)();
     }
 }
 
@@ -764,13 +834,29 @@ impl<'a, M: Mode> Lpuart<'a, M> {
         }
 
         // Enable clocks
-        let conf = LpuartConfig {
-            power: config.power,
-            source: config.source,
-            div: config.div,
-            instance: T::CLOCK_INSTANCE,
+        #[cfg(not(feature = "_mcxn"))]
+        let parts = {
+            let conf = LpuartConfig {
+                power: config.power,
+                source: config.source,
+                div: config.div,
+                instance: T::CLOCK_INSTANCE,
+            };
+            unsafe { crate::clocks::enable_and_reset::<T>(&conf).map_err(Error::ClockSetup)? }
         };
-        let parts = unsafe { enable_and_reset::<T>(&conf).map_err(Error::ClockSetup)? };
+        // The LPUART registers are unreachable until the hosting LP_FLEXCOMM
+        // selects its UART personality.
+        #[cfg(feature = "_mcxn")]
+        let parts = unsafe {
+            crate::clocks::periph_helpers::enable_flexcomm::<T>(
+                T::FLEXCOMM_INDEX,
+                T::FLEXCOMM,
+                crate::pac::lp_flexcomm::Persel::Uart,
+                config.source,
+                config.div,
+            )
+            .map_err(Error::ClockSetup)?
+        };
 
         // Perform initialization sequence
         perform_software_reset(T::info());

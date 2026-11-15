@@ -39,15 +39,7 @@ impl<'a> Lpuart<'a, Buffered> {
         }
 
         // Enable clocks and initialize hardware
-        let conf = LpuartConfig {
-            power: config.power,
-            source: config.source,
-            div: config.div,
-            instance: T::CLOCK_INSTANCE,
-        };
-        let parts = unsafe { enable_and_reset::<T>(&conf).map_err(Error::ClockSetup)? };
-
-        Self::init::<T>(enable_tx, enable_rx, enable_cts, enable_rts, config)?;
+        let wake_guard = Self::init::<T>(enable_tx, enable_rx, enable_cts, enable_rts, config)?;
 
         // Enable interrupts for buffered operation
         cortex_m::interrupt::free(|_| {
@@ -66,7 +58,7 @@ impl<'a> Lpuart<'a, Buffered> {
             T::Interrupt::enable();
         }
 
-        Ok(parts.wake_guard)
+        Ok(wake_guard)
     }
 
     /// Helper for full-duplex initialization

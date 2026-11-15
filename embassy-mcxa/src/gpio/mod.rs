@@ -12,16 +12,20 @@ pub(crate) use asynch::{Info, SealedInstance};
 
 #[cfg(not(feature = "_mcxn"))]
 mod mcxa;
+/// Pin function (PCR `MUX`) selection.
 #[cfg(not(feature = "_mcxn"))]
-use mcxa::Mux as PinMux;
+#[doc(hidden)]
+pub use mcxa::Mux;
 #[cfg(not(feature = "_mcxn"))]
 pub(crate) use mcxa::SealedPin;
 #[cfg(not(feature = "_mcxn"))]
 pub use mcxa::{AnyPin, GpioPin};
 #[cfg(feature = "_mcxn")]
 mod mcxn;
+/// Pin function (PCR `MUX`) selection.
 #[cfg(feature = "_mcxn")]
-use mcxn::Mux as PinMux;
+#[doc(hidden)]
+pub use mcxn::Mux;
 #[cfg(feature = "_mcxn")]
 pub(crate) use mcxn::SealedPin;
 #[cfg(feature = "_mcxn")]

@@ -22,4 +22,4 @@ pub(crate) use mcxn::enable_ostimer_clock;
 #[cfg(feature = "_mcxn")]
 pub use mcxn::*;
 #[cfg(feature = "_mcxn")]
-pub(crate) use mcxn::{Gate, init_gpio_clocks, wait};
+pub(crate) use mcxn::{Gate, disable, init_gpio_clocks, wait};

@@ -15,8 +15,27 @@ type Dse = DriveStrength;
 
 type Sre = SlewRate;
 
-pub(crate) enum Mux {
-    Mux0,
+/// PCR `MUX` pin function. `Mux0` is GPIO; other values select the alternate
+/// functions listed in the chip's pin-mux table.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Mux {
+    Mux0 = 0,
+    Mux1 = 1,
+    Mux2 = 2,
+    Mux3 = 3,
+    Mux4 = 4,
+    Mux5 = 5,
+    Mux6 = 6,
+    Mux7 = 7,
+    Mux8 = 8,
+    Mux9 = 9,
+    Mux10 = 10,
+    Mux11 = 11,
+    Mux12 = 12,
+    Mux13 = 13,
+    Mux14 = 14,
+    Mux15 = 15,
 }
 
 macro_rules! modify_mcxn_pcr {
@@ -112,8 +131,8 @@ pub(crate) trait SealedPin {
 
     fn gpio(&self) -> crate::pac::gpio::Gpio;
 
-    fn set_function(&self, _function: Mux) {
-        modify_mcxn_pcr!(self, |w| { w.set_mux(0u8.into()) });
+    fn set_function(&self, function: Mux) {
+        modify_mcxn_pcr!(self, |w| { w.set_mux((function as u8).into()) });
     }
 
     fn set_pull(&self, pull: Pull) {

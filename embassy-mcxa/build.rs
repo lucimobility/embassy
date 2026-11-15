@@ -89,6 +89,7 @@ fn main() {
         generated.push(quote! { pub(crate) const MCXN_DEVICE_TYPE: u16 = #device_type; });
     }
     generated.push(generate_instance_calls());
+    generated.push(generate_lpuart_pin_impls());
     if is_mcxn() {
         generated.push(generate_mcxn_pcr_dispatch());
         generated.push(generate_mcxn_gpio_clock_enable());
@@ -103,7 +104,6 @@ fn main() {
             generate_i3c_pin_impls(),
             generate_spi_pin_impls(),
             generate_ctimer_pin_impls(),
-            generate_lpuart_pin_impls(),
             generate_flexspi_pin_impls(),
             generate_dac_pin_impls(),
             generate_flexcan_pin_impls(),
@@ -237,6 +237,7 @@ fn generate_cc_gates() -> TokenStream {
         if is_mcxn()
             && !(is_numbered(peripheral.name, "GPIO")
                 || is_numbered(peripheral.name, "PORT")
+                || is_numbered(peripheral.name, "LPUART")
                 || peripheral.name == "OSTIMER0")
         {
             continue;
@@ -313,7 +314,7 @@ fn generate_instance_calls() -> TokenStream {
         "adc", "cmp", "crc", "dac", "gpio", "trng", "wwdt", "ctimer", "lpi2c", "i3c", "lpuart", "lpspi", "flexspi",
         "can",
     ];
-    const MCXN_REQUIRES_INSTANCE: &[&str] = &["gpio"];
+    const MCXN_REQUIRES_INSTANCE: &[&str] = &["gpio", "lpuart"];
     let requires_instance = if is_mcxn() {
         MCXN_REQUIRES_INSTANCE
     } else {
@@ -729,7 +730,12 @@ fn generate_lpuart_pin_impls() -> TokenStream {
 
     for lpuart in METADATA.peripherals.iter().filter(|p| is_numbered(p.name, "LPUART")) {
         let lpuart_name = format_ident!("{}", lpuart.name);
-        for signal in lpuart.signals {
+        // The driver has no modem-control (DCD/DSR/DTR) support.
+        for signal in lpuart
+            .signals
+            .iter()
+            .filter(|s| matches!(s.name, "TXD" | "RXD" | "CTS_B" | "RTS_B"))
+        {
             let signal_name = format_ident!("{}", signal.name);
             for pin in signal.pins {
                 let pin_name = format_ident!("{}", pin.pin);

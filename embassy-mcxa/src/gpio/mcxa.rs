@@ -6,7 +6,7 @@ use embassy_hal_internal::{Peri, PeripheralType};
 
 use super::{DriveStrength, Flex, Inverter, Mode, OpenDrain, Pull, SlewRate};
 use crate::pac::common::{RW, Reg};
-pub(super) use crate::pac::port::Mux;
+pub use crate::pac::port::Mux;
 use crate::pac::port::Pcr;
 
 impl From<OpenDrain> for bool {

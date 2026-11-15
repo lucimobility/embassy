@@ -212,6 +212,22 @@ define_counters!(
     interrupt_lpuart4_wake,
     interrupt_lpuart5,
     interrupt_lpuart5_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_lpuart6,
+    #[cfg(feature = "_mcxn")]
+    interrupt_lpuart6_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_lpuart7,
+    #[cfg(feature = "_mcxn")]
+    interrupt_lpuart7_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_lpuart8,
+    #[cfg(feature = "_mcxn")]
+    interrupt_lpuart8_wake,
+    #[cfg(feature = "_mcxn")]
+    interrupt_lpuart9,
+    #[cfg(feature = "_mcxn")]
+    interrupt_lpuart9_wake,
     interrupt_ostimer,
     interrupt_ostimer_alarm,
     interrupt_rtc0,

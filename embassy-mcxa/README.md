@@ -24,7 +24,17 @@ port's first interrupt line, so bind `GPIOn0` (e.g. `GPIO00 =>
 gpio::InterruptHandler<peripherals::GPIO0>`); `GPIOn1` is not used. PORT5 pads (the VBAT domain) have no drive-strength or
 slew-rate control, so `set_drive_strength` and `set_slew_rate` leave them
 unchanged. N2xx is single-core; on dual-core N5xx/N9xx, CPU1 must remain held
-in reset. Other MCXN peripherals are not supported yet. Only MCXN556S and
+in reset.
+
+LPUART0-9 run in blocking and buffered (interrupt) modes; DMA and BBQ modes
+are not available on MCXN. Bind `LP_FLEXCOMMn` to the instance's handler. The
+functional clock is FRO12M through the 8-bit `FLEXCOMMCLKDIVn`
+(`clocks::periph_helpers::{LpuartClockSel, Div8}`), and MCXN's LPUART has no
+TXD/RXD swap. Each `LP_FLEXCOMMn` hosts LPUARTn, LPSPIn and LPI2Cn behind one
+`PSELID` personality; LPUART initialization resets the flexcomm and selects
+UART, so no other driver may use the same `n` at the same time.
+
+Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
 other chip selections. Use the ordinary
 `embassy-executor/platform-cortex-m` executor; the HAL's `executor-platform`
