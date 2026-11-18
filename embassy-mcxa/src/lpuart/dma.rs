@@ -80,7 +80,10 @@ impl<'a> RxDmaGuard<'a> {
         // Ensure DMA writes are visible to CPU
         cortex_m::asm::dsb();
         // Cleanup
-        self.info.regs().baud().modify(|w| w.set_rdmae(false));
+        self.info.regs().baud().modify(|w| {
+            w.set_rdmae(false);
+            w.set_ridmae(false);
+        });
         let _ = self.info.regs().baud().read();
         self.dma.stop();
         // Don't run drop since we've cleaned up
@@ -90,7 +93,10 @@ impl<'a> RxDmaGuard<'a> {
 
 impl Drop for RxDmaGuard<'_> {
     fn drop(&mut self) {
-        self.info.regs().baud().modify(|w| w.set_rdmae(false));
+        self.info.regs().baud().modify(|w| {
+            w.set_rdmae(false);
+            w.set_ridmae(false);
+        });
         let _ = self.info.regs().baud().read();
         self.dma.stop();
     }
@@ -423,6 +429,76 @@ impl<'a> LpuartRx<'a, Dma<'a>> {
         guard.complete();
 
         Ok(len)
+    }
+
+    /// Read one packet: everything received until the line goes idle, up to
+    /// `buf.len()` bytes.
+    ///
+    /// The idle length is [`Config::rx_idle_config`] characters, counted from
+    /// the start or stop bit as [`Config::rx_idle_type`] selects. On the idle
+    /// condition the LPUART signals end-of-packet and the DMA retires the
+    /// transfer early, so this returns once per packet with its length. A
+    /// return of `buf.len()` means the buffer filled first; any remaining
+    /// bytes of that packet start the next read.
+    ///
+    /// The receiver keeps running between reads, but nothing drains its FIFO
+    /// until the next call arms the DMA again. Call again before the FIFO can
+    /// overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] for an empty buffer or one longer
+    /// than the DMA transfer limit.
+    pub async fn read_until_idle(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        if buf.is_empty() || buf.len() > DMA_MAX_TRANSFER_SIZE {
+            return Err(Error::InvalidArgument);
+        }
+
+        loop {
+            check_and_clear_rx_errors(self.info)?;
+
+            let start = buf.as_ptr() as u32;
+            let peri_addr = self.info.regs().data().as_ptr() as *const u8;
+            let rx_dma = &mut self.mode.dma;
+
+            unsafe {
+                rx_dma.disable_request();
+                rx_dma.clear_done();
+                rx_dma.clear_interrupt();
+                rx_dma.set_request_source(self.mode.request);
+                rx_dma.setup_read_from_peripheral(peri_addr, &mut *buf, false, TransferOptions::COMPLETE_INTERRUPT)?;
+                rx_dma.enable_end_of_packet();
+
+                // A stale IDLE flag from the previous packet would end this
+                // transfer before any data arrives.
+                self.info.regs().stat().write(|w| w.set_idle(true));
+                self.info.regs().baud().modify(|w| {
+                    w.set_rdmae(true);
+                    w.set_ridmae(true);
+                });
+                rx_dma.enable_request();
+            }
+
+            let guard = RxDmaGuard::new(rx_dma.reborrow(), self.info);
+            core::future::poll_fn(|cx| {
+                let _ = guard.dma.wait_cell().poll_wait(cx);
+                if guard.dma.is_done() {
+                    core::task::Poll::Ready(())
+                } else {
+                    core::task::Poll::Pending
+                }
+            })
+            .await;
+
+            let received = guard.dma.daddr().wrapping_sub(start) as usize;
+            guard.complete();
+
+            // An idle condition with an empty FIFO ends the transfer with
+            // nothing received; wait for the next packet instead.
+            if received > 0 {
+                return Ok(received);
+            }
+        }
     }
 
     /// Internal helper to read a single chunk (max 0x7FFF bytes) using DMA.
@@ -810,6 +886,12 @@ impl<'a> Lpuart<'a, Dma<'a>> {
     /// Read data using DMA
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         self.rx.read(buf).await
+    }
+    /// Read one idle-terminated packet.
+    ///
+    /// See [`LpuartRx::read_until_idle`] for more information.
+    pub async fn read_until_idle(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        self.rx.read_until_idle(buf).await
     }
     /// Flush TX.
     ///

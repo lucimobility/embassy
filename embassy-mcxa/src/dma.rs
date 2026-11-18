@@ -908,6 +908,17 @@ impl DmaChannel<'_> {
         self.tcd().tcd_daddr().read().daddr()
     }
 
+    /// Let the peripheral's end-of-packet signal retire the configured
+    /// transfer early, as if its major loop completed (`TCD_CSR[EEOP]`).
+    ///
+    /// # Safety
+    ///
+    /// Call after the TCD is configured and before the channel request is
+    /// enabled.
+    pub(crate) unsafe fn enable_end_of_packet(&self) {
+        self.tcd().tcd_csr().modify(|w| w.set_eeop(true));
+    }
+
     /// Return the current ping-pong ownership state for this channel.
     pub(crate) fn ping_pong_status(&self) -> Option<PingPongStatus> {
         ping_pong_status(self.dma(), self.channel())
