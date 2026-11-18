@@ -123,13 +123,15 @@ use embassy_hal_internal::{Peri, PeripheralType};
 use maitake_sync::WaitCell;
 
 pub(crate) use crate::_generated::DmaRequest;
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::enable_and_reset;
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::NoConfig;
 use crate::dma::sealed::SealedChannel;
 use crate::pac::edma_tcd::{Bwc, Size, TcdAttr, TcdBiterElinkno, TcdCiterElinkno, TcdCsr};
 use crate::pac::{self, Interrupt};
 use crate::peripherals::DMA0;
-#[cfg(feature = "_mcxa5xx")]
+#[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
 use crate::peripherals::DMA1;
 
 /// Initialize DMA controller (clock enabled, reset released, controller configured).
@@ -140,7 +142,10 @@ use crate::peripherals::DMA1;
 /// for normal operation with round-robin arbitration.
 pub(crate) fn init() {
     // Enable DMA0 clock and release reset
+    #[cfg(not(feature = "_mcxn"))]
     let _ = unsafe { enable_and_reset::<DMA0>(&NoConfig) };
+    #[cfg(feature = "_mcxn")]
+    let _ = unsafe { <DMA0 as crate::clocks::Gate>::initialize() };
 
     // Configure DMA controller
     pac::DMA0.mp_csr().modify(|w| {
@@ -154,9 +159,12 @@ pub(crate) fn init() {
     // Enable DMA1 clock, release reset, and configure its management page.
     // Without this, any access to the DMA1 TCD registers faults because the
     // peripheral is unclocked and held in reset.
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     {
+        #[cfg(not(feature = "_mcxn"))]
         let _ = unsafe { enable_and_reset::<DMA1>(&NoConfig) };
+        #[cfg(feature = "_mcxn")]
+        let _ = unsafe { <DMA1 as crate::clocks::Gate>::initialize() };
 
         pac::DMA1.mp_csr().modify(|w| {
             w.set_edbg(true);
@@ -480,8 +488,12 @@ impl PingPongStatus {
 }
 
 // Because mcxa2xx only has 1 DMA instance, we need to conditionally set the instance count.
-const DMA_INSTANCE_COUNT: usize = if cfg!(feature = "_mcxa5xx") { 2 } else { 1 };
-const DMA_CHANNEL_COUNT: usize = 12;
+const DMA_INSTANCE_COUNT: usize = if cfg!(any(feature = "_mcxa5xx", feature = "_mcxn")) {
+    2
+} else {
+    1
+};
+const DMA_CHANNEL_COUNT: usize = if cfg!(feature = "_mcxn") { 16 } else { 12 };
 
 fn ping_pong_status(dma: usize, channel: usize) -> Option<PingPongStatus> {
     let value = STATES[dma][channel].ping_pong_status.load(Ordering::Acquire);
@@ -869,12 +881,7 @@ impl DmaChannel<'_> {
     /// Return a reference to the underlying TCD register block.
     #[inline]
     pub(crate) fn tcd(&self) -> pac::edma_tcd::Tcd {
-        match self.dma() {
-            0 => pac::EDMA_TCD0.tcd(self.channel.channel()),
-            #[cfg(feature = "_mcxa5xx")]
-            1 => pac::EDMA_TCD1.tcd(self.channel.channel()),
-            _ => unreachable!(),
-        }
+        tcd_regs(self.dma(), self.channel())
     }
 
     /// set a manual callback to be called AFTER the DMA interrupt is processed. Will be called in the DMA interrupt
@@ -2942,6 +2949,28 @@ pub struct ScatterGatherResult {
     pub error: Option<Error>,
 }
 
+/// The channel and TCD registers of `channel` on DMA controller `dma`.
+#[inline]
+fn tcd_regs(dma: usize, channel: usize) -> pac::edma_tcd::Tcd {
+    #[cfg(not(feature = "_mcxn"))]
+    match dma {
+        0 => pac::EDMA_TCD0.tcd(channel),
+        #[cfg(feature = "_mcxa5xx")]
+        1 => pac::EDMA_TCD1.tcd(channel),
+        _ => unreachable!(),
+    }
+    // MCXN's per-instance channel types differ from `Tcd` only in the CH_SBR
+    // field model; the register layout is identical.
+    #[cfg(feature = "_mcxn")]
+    unsafe {
+        pac::edma_tcd::Tcd::from_ptr(match dma {
+            0 => pac::TCD0.tcd(channel).as_ptr(),
+            1 => pac::TCD1.tcd(channel).as_ptr(),
+            _ => unreachable!(),
+        })
+    }
+}
+
 /// Interrupt handler helper.
 ///
 /// Call this from your interrupt handler to clear the interrupt flag and wake the waker.
@@ -2955,12 +2984,7 @@ pub(crate) unsafe fn on_interrupt(dma: usize, channel: usize) {
     critical_section::with(|_| {
         crate::perf_counters::incr_interrupt_edma0();
 
-        let t = match dma {
-            0 => pac::EDMA_TCD0.tcd(channel),
-            #[cfg(feature = "_mcxa5xx")]
-            1 => pac::EDMA_TCD1.tcd(channel),
-            _ => unreachable!(),
-        };
+        let t = tcd_regs(dma, channel);
 
         let state = &STATES[dma][channel];
         let es = t.ch_es().read();

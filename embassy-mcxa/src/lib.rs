@@ -44,7 +44,7 @@ pub mod crc;
 pub mod ctimer;
 #[cfg(mcxa_dac)]
 pub mod dac;
-#[cfg(mcxa_dma)]
+#[cfg(any(mcxa_dma, mcx_n_dma))]
 pub mod dma;
 #[cfg(mcxa_eim)]
 pub mod eim;

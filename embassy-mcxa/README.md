@@ -28,8 +28,10 @@ in reset.
 
 LPUART0-9, LPI2C0-9 (controller and target) and LPSPI0-9 (controller) use the
 MCXA drivers in blocking and interrupt-driven modes: buffered for LPUART,
-async for LPI2C and LPSPI. DMA modes, and LPUART's BBQ mode, are not available
-on MCXN. Bind `LP_FLEXCOMMn` to the instance's handler. The functional clock is
+async for LPI2C and LPSPI. LPUART also has its DMA mode, on the DMA0_CHn and
+DMA1_CHn channels of the two eDMA controllers; LPI2C and LPSPI DMA modes, and
+LPUART's BBQ mode, are not available on MCXN. Bind `LP_FLEXCOMMn` to the
+instance's handler. The functional clock is
 FRO12M through the 8-bit `FLEXCOMMCLKDIVn`
 (`clocks::periph_helpers::{FlexcommClockSel, Div8}`), and MCXN's LPUART has no
 TXD/RXD swap.

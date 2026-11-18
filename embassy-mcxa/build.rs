@@ -96,9 +96,9 @@ fn main() {
         generated.push(generate_mcxn_pcr_dispatch());
         generated.push(generate_mcxn_gpio_clock_enable());
     }
+    generated.extend([generate_dma_requests_enum(), generate_dma_impls()]);
     if !is_mcxn() {
         generated.extend([
-            generate_dma_requests_enum(),
             generate_adc_pin_impls(),
             generate_cmp_pin_impls(),
             generate_clkout_impls(),
@@ -107,7 +107,6 @@ fn main() {
             generate_flexspi_pin_impls(),
             generate_dac_pin_impls(),
             generate_flexcan_pin_impls(),
-            generate_dma_impls(),
         ]);
     }
 
@@ -165,10 +164,9 @@ fn generate_peripherals_call() -> TokenStream {
     for (dma_num, dma_peripheral) in METADATA
         .peripherals
         .iter()
-        .filter(|_| !is_mcxn())
         .filter_map(|p| prefix_num(p.name, "DMA").map(|dma_num| (dma_num, p)))
     {
-        let channels_num = find_num(dma_peripheral.driver_name, "DMA").unwrap();
+        let channels_num = dma_channel_count(dma_peripheral);
 
         for channel in 0..channels_num {
             singletons.push(Singleton::just_name(format!("DMA{dma_num}_CH{channel}")));
@@ -240,6 +238,7 @@ fn generate_cc_gates() -> TokenStream {
                 || is_numbered(peripheral.name, "LPUART")
                 || is_numbered(peripheral.name, "LPI2C")
                 || is_numbered(peripheral.name, "LPSPI")
+                || is_numbered(peripheral.name, "DMA")
                 || peripheral.name == "OSTIMER0")
         {
             continue;
@@ -803,17 +802,22 @@ fn generate_dma_requests_enum() -> TokenStream {
         .iter()
         .filter_map(|p| prefix_num(p.name, "DMA").map(|num| (p, num)))
     {
-        let num_channels = find_num(dma.driver_name, "DMA").unwrap();
+        let num_channels = dma_channel_count(dma);
 
         for channel_num in 0..num_channels {
+            let channel_ident = format_ident!("DMA{dma_num}_CH{channel_num}");
+            // MCXN names the channel interrupts EDMA_n_CHm.
+            let irq_ident = if is_mcxn() {
+                format_ident!("EDMA_{dma_num}_CH{channel_num}")
+            } else {
+                channel_ident.clone()
+            };
             let dma_num = proc_macro2::Literal::u32_unsuffixed(dma_num);
             let channel_num = proc_macro2::Literal::u32_unsuffixed(channel_num);
 
-            let channel_ident = format_ident!("DMA{dma_num}_CH{channel_num}");
-
             generated.extend(quote! {
-                crate::impl_dma_channel!(#channel_ident, #dma_num, #channel_num, #channel_ident);
-                crate::impl_dma_interrupt_handler!(#channel_ident, #dma_num, #channel_num);
+                crate::impl_dma_channel!(#channel_ident, #dma_num, #channel_num, #irq_ident);
+                crate::impl_dma_interrupt_handler!(#irq_ident, #dma_num, #channel_num);
             });
         }
     }
@@ -822,17 +826,42 @@ fn generate_dma_requests_enum() -> TokenStream {
 }
 
 fn generate_dma_impls() -> TokenStream {
+    use convert_case::ccase;
+
+    // MCXA signal names already carry the peripheral (`LPUART0Rx`); MCXN's are
+    // bare (`RX`), so prefix the peripheral name.
     let mut dma_requests = HashMap::new();
-    for dma_mux in METADATA.peripherals.iter().flat_map(|p| p.dma_muxing) {
-        dma_requests.insert(dma_mux.signal, dma_mux.request);
+    for peripheral in METADATA.peripherals {
+        for dma_mux in peripheral.dma_muxing {
+            let name = if is_mcxn() {
+                ccase!(pascal, format!("{}_{}", peripheral.name, dma_mux.signal))
+            } else {
+                ccase!(pascal, dma_mux.signal)
+            };
+            dma_requests.insert(name, dma_mux.request);
+        }
     }
     let mut sorted_dma_requests = dma_requests.into_iter().collect::<Vec<_>>();
-    sorted_dma_requests.sort_unstable_by_key(|(_, request)| *request);
-    let enum_variants = sorted_dma_requests.into_iter().map(|(name, value)| {
-        use convert_case::ccase;
-        let name = format_ident!("{}", ccase!(pascal, name));
-        quote! { #name = #value }
-    });
+    sorted_dma_requests.sort_unstable();
+    sorted_dma_requests.sort_by_key(|(_, request)| *request);
+
+    // On MCXN, the functions of one LP_FLEXCOMM share a request number. The
+    // first name for each number is the variant; the rest alias it.
+    let mut enum_variants = Vec::new();
+    let mut aliases = Vec::new();
+    let mut last: Option<(u8, proc_macro2::Ident)> = None;
+    for (name, value) in sorted_dma_requests {
+        let name = format_ident!("{}", name);
+        match &last {
+            Some((last_value, variant)) if *last_value == value => {
+                aliases.push(quote! { pub const #name: Self = Self::#variant; });
+            }
+            _ => {
+                enum_variants.push(quote! { #name = #value });
+                last = Some((value, name));
+            }
+        }
+    }
     quote! {
         /// DMA request sources
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -842,7 +871,10 @@ fn generate_dma_impls() -> TokenStream {
             #(#enum_variants),*
         }
 
+        #[allow(non_upper_case_globals)]
         impl DmaRequest {
+            #(#aliases)*
+
             /// Convert enumerated value into a raw integer
             pub const fn number(self) -> u8 {
                 self as u8
@@ -879,6 +911,15 @@ fn rustfmt(path: impl AsRef<Path>) {
             }
         }
     }
+}
+
+/// Number of channels of a DMA controller, from its driver name (`mcxa/DMA::DMA8`,
+/// `mcx/n/DMA::Dma16`, and `mcx/n/n2/DMA::DmaEight` for the MCXN23x DMA1).
+fn dma_channel_count(dma: &nxp_pac::metadata::Peripheral) -> u32 {
+    find_num(dma.driver_name, "::DMA")
+        .or_else(|| find_num(dma.driver_name, "::Dma"))
+        .or_else(|| dma.driver_name.ends_with("::DmaEight").then_some(8))
+        .unwrap_or_else(|| panic!("no channel count in DMA driver name {}", dma.driver_name))
 }
 
 /// Parse the number directly following `prefix` at the start of `s`, e.g. `prefix_num("DMA0", "DMA") == Some(0)`.

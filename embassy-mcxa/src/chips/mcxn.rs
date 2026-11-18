@@ -21,6 +21,7 @@ pub fn init(config: crate::config::Config) -> Peripherals {
             irq.set_priority(config.gpio_interrupt_priority);
         }
         crate::init_time_driver(config.time_interrupt_priority);
+        crate::dma::init();
         peripherals
     })
 }

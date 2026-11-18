@@ -14,7 +14,6 @@ use crate::clocks::periph_helpers::LpuartClockSel;
 #[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::{Div4, LpuartConfig};
 use crate::clocks::{ClockError, Gate, WakeGuard};
-#[cfg(not(feature = "_mcxn"))]
 use crate::dma::DmaRequest;
 use crate::gpio::{AnyPin, SealedPin};
 use crate::interrupt;
@@ -24,7 +23,6 @@ use crate::pac::lpuart::Idlecfg as IdleConfig;
 pub(crate) mod bbq;
 mod blocking;
 mod buffered;
-#[cfg(not(feature = "_mcxn"))]
 mod dma;
 
 #[cfg(not(feature = "_mcxn"))]
@@ -33,7 +31,6 @@ pub use bbq::{
 };
 pub use blocking::Blocking;
 pub use buffered::{Buffered, BufferedInterruptHandler};
-#[cfg(not(feature = "_mcxn"))]
 pub use dma::{Dma, RingBufferedLpuartRx};
 
 mod sealed {
@@ -142,9 +139,7 @@ pub(crate) trait SealedInstance: InstanceGate {
 
     #[cfg(not(feature = "_mcxn"))]
     const CLOCK_INSTANCE: crate::clocks::periph_helpers::LpuartInstance;
-    #[cfg(not(feature = "_mcxn"))]
     const TX_DMA_REQUEST: DmaRequest;
-    #[cfg(not(feature = "_mcxn"))]
     const RX_DMA_REQUEST: DmaRequest;
     /// `n` of the `LP_FLEXCOMMn` that hosts this LPUART.
     #[cfg(feature = "_mcxn")]
@@ -197,9 +192,7 @@ macro_rules! impl_lpuart_instance {
                 #[cfg(not(feature = "_mcxn"))]
                 const CLOCK_INSTANCE: $crate::clocks::periph_helpers::LpuartInstance
                     = $crate::clocks::periph_helpers::LpuartInstance::[<Lpuart $n>];
-                #[cfg(not(feature = "_mcxn"))]
                 const TX_DMA_REQUEST: $crate::dma::DmaRequest = $crate::dma::DmaRequest::[<Lpuart $n Tx>];
-                #[cfg(not(feature = "_mcxn"))]
                 const RX_DMA_REQUEST: $crate::dma::DmaRequest = $crate::dma::DmaRequest::[<Lpuart $n Rx>];
                 #[cfg(feature = "_mcxn")]
                 const FLEXCOMM_INDEX: usize = $n;
@@ -619,7 +612,6 @@ pub enum Error {
     Other,
 }
 
-#[cfg(not(feature = "_mcxn"))]
 impl From<crate::dma::InvalidParameters> for Error {
     fn from(_value: crate::dma::InvalidParameters) -> Self {
         Error::Other
