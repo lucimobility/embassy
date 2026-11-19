@@ -31,7 +31,7 @@ pub use bbq::{
 };
 pub use blocking::Blocking;
 pub use buffered::{Buffered, BufferedInterruptHandler};
-pub use dma::{Dma, RingBufferedLpuartRx};
+pub use dma::{Dma, Packet, PacketDmaLpuartRx, RingBufferedLpuartRx};
 
 mod sealed {
     pub trait Sealed {}

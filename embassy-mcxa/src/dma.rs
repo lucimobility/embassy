@@ -919,6 +919,79 @@ impl DmaChannel<'_> {
         self.tcd().tcd_csr().modify(|w| w.set_eeop(true));
     }
 
+    /// Configure a continuous byte read from `peri_addr` into `ring`, one
+    /// packet per slot, without enabling the channel request.
+    ///
+    /// Every slot is given to the DMA. Each slot's TCD reads up to `LEN`
+    /// bytes, ends early on end-of-packet, stores its final destination address
+    /// in the slot's end word (ESDA), raises the channel interrupt, and loads
+    /// the next slot's TCD (ESG); the last links back to the first, and the
+    /// request stays enabled across slots. The ISR moves filled slots to the
+    /// ring's reader queue (see [`PacketRing`]).
+    ///
+    /// # Safety
+    ///
+    /// - `peri_addr` must remain valid for byte reads while the channel runs.
+    /// - `ring` must remain valid, and is accessed only through the
+    ///   [`PacketRing`] reader functions, until the channel is stopped with
+    ///   [`DmaChannel::stop`].
+    pub(crate) unsafe fn setup_packet_ring<const N: usize, const LEN: usize>(
+        &mut self,
+        peri_addr: *const u8,
+        ring: *mut PacketRing<N, LEN>,
+    ) -> Result<(), InvalidParameters> {
+        if N < 2 || LEN == 0 || LEN > DMA_MAX_TRANSFER_SIZE {
+            return Err(InvalidParameters);
+        }
+
+        let tcds = unsafe { (&raw mut (*ring).tcds).cast::<Tcd>() };
+        for k in 0..N {
+            let mut csr = TcdCsr(0);
+            csr.set_intmajor(true);
+            csr.set_esg(true);
+            csr.set_eeop(true);
+            csr.set_esda(true);
+            let tcd = Tcd {
+                saddr: peri_addr as u32,
+                soff: 0,
+                // 8-bit source and destination.
+                attr: 0,
+                nbytes: 1,
+                // With ESDA, SLAST_SDA is where the final DADDR is stored.
+                slast: PacketRing::<N, LEN>::end_ptr(ring, k) as i32,
+                daddr: PacketRing::<N, LEN>::data_ptr(ring, k) as u32,
+                doff: 1,
+                citer: LEN as u16,
+                // With ESG, DLAST_SGA is the next TCD.
+                dlast_sga: unsafe { tcds.add((k + 1) % N) } as i32,
+                csr: csr.0,
+                biter: LEN as u16,
+            };
+            unsafe {
+                tcds.add(k).write_volatile(tcd);
+                PacketRing::<N, LEN>::end_ptr(ring, k).write_volatile(0);
+            }
+        }
+        unsafe {
+            (&raw mut (*ring).book).write_volatile(RingBook::new(self.dma(), self.channel()));
+        }
+
+        Self::reset_channel_state(&self.tcd());
+        self.prepare_peripheral_scatter_gather();
+        let state = &STATES[self.dma()][self.channel()];
+        let hook: unsafe fn(*mut ()) = PacketRing::<N, LEN>::on_interrupt;
+        state.packet_ring_hook.store(hook as *mut (), Ordering::Relaxed);
+        state.packet_ring.store(ring.cast(), Ordering::Release);
+
+        // The whole ring must be visible before its head is loaded.
+        fence(Ordering::Release);
+        unsafe { self.load_tcd(&*tcds) };
+        self.enable_interrupt();
+        fence(Ordering::Release);
+
+        Ok(())
+    }
+
     /// Return the current ping-pong ownership state for this channel.
     pub(crate) fn ping_pong_status(&self) -> Option<PingPongStatus> {
         ping_pong_status(self.dma(), self.channel())
@@ -1842,6 +1915,7 @@ impl DmaChannel<'_> {
             cortex_m::peripheral::NVIC::unpend(self.channel.interrupt());
             state.peripheral_scatter_gather_active.store(false, Ordering::Release);
             state.peripheral_scatter_gather_done.store(false, Ordering::Release);
+            state.packet_ring.store(core::ptr::null_mut(), Ordering::Release);
             state.software_scatter_gather.store(false, Ordering::Release);
             set_ping_pong_status(self.dma(), self.channel(), None);
         });
@@ -2103,7 +2177,15 @@ impl DmaChannel<'_> {
     /// - The TCD must be properly initialized.
     /// - The caller must ensure no concurrent access to the same channel.
     unsafe fn load_tcd(&self, tcd: &Tcd) {
-        let t = self.tcd();
+        unsafe { Self::write_tcd(&self.tcd(), tcd) }
+    }
+
+    /// Write an in-memory TCD into channel registers `t`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`DmaChannel::load_tcd`].
+    unsafe fn write_tcd(t: &pac::edma_tcd::Tcd, tcd: &Tcd) {
         t.tcd_saddr().write(|w| w.set_saddr(tcd.saddr));
         t.tcd_soff().write(|w| w.set_soff(tcd.soff as u16));
         t.tcd_attr().write(|w| w.0 = tcd.attr);
@@ -2138,6 +2220,249 @@ struct Tcd {
     pub biter: u16,
 }
 
+impl Tcd {
+    const ZERO: Self = Self {
+        saddr: 0,
+        soff: 0,
+        attr: 0,
+        nbytes: 0,
+        slast: 0,
+        daddr: 0,
+        doff: 0,
+        citer: 0,
+        dlast_sga: 0,
+        csr: 0,
+        biter: 0,
+    };
+}
+
+/// Storage for a continuous, packet-at-a-time peripheral receive: `N` slots of
+/// `LEN` bytes, received into in turn.
+///
+/// Each slot has its own in-memory TCD. The TCDs chain into a ring by
+/// scatter-gather, and each ends early on the peripheral's end-of-packet
+/// signal, so the DMA moves to the next slot at every packet boundary without
+/// software. On completion the DMA stores the slot's final write address in
+/// the slot's end word.
+///
+/// The channel ISR takes completed slots in DMA order. A filled slot joins the
+/// reader queue. A slot that ended with nothing received goes back to the DMA,
+/// which is pointed back at it if it has not started on the next slot, so
+/// empty completions do not advance the ring. If the slot the DMA has just
+/// loaded is still the reader's, the ISR pauses the channel, and releasing
+/// that slot resumes it.
+///
+/// The storage must stay in DMA-accessible RAM for as long as the receiver
+/// that uses it.
+#[repr(C)]
+pub struct PacketRing<const N: usize, const LEN: usize> {
+    tcds: [Tcd; N],
+    /// Final DMA write address per slot; 0 until the DMA completes the slot.
+    ends: [u32; N],
+    book: RingBook<N>,
+    data: [[u8; LEN]; N],
+}
+
+/// Slot ownership of a [`PacketRing`], shared by the channel ISR and the
+/// reader (which masks interrupts around its accesses).
+#[derive(Clone, Copy)]
+struct RingBook<const N: usize> {
+    dma: usize,
+    channel: usize,
+    /// Slot the DMA completes next.
+    hw: usize,
+    /// Whether each slot belongs to the DMA (otherwise to the reader).
+    dma_owned: [bool; N],
+    /// Filled slots awaiting the reader, oldest first, from `head`.
+    queue: [usize; N],
+    head: usize,
+    queued: usize,
+    /// The ISR paused the channel because slot `hw` belongs to the reader.
+    paused: bool,
+}
+
+impl<const N: usize> RingBook<N> {
+    const fn new(dma: usize, channel: usize) -> Self {
+        Self {
+            dma,
+            channel,
+            hw: 0,
+            dma_owned: [true; N],
+            queue: [0; N],
+            head: 0,
+            queued: 0,
+            paused: false,
+        }
+    }
+}
+
+impl<const N: usize, const LEN: usize> PacketRing<N, LEN> {
+    /// Create empty ring storage.
+    pub const fn new() -> Self {
+        Self {
+            tcds: [Tcd::ZERO; N],
+            ends: [0; N],
+            book: RingBook::new(0, 0),
+            data: [[0; LEN]; N],
+        }
+    }
+
+    fn end_ptr(ring: *mut Self, k: usize) -> *mut u32 {
+        unsafe { (&raw mut (*ring).ends).cast::<u32>().add(k) }
+    }
+
+    fn data_ptr(ring: *mut Self, k: usize) -> *mut u8 {
+        unsafe { (&raw mut (*ring).data).cast::<u8>().add(k * LEN) }
+    }
+
+    /// Channel ISR hook: take completed slots, and pause if the DMA has
+    /// reached a slot the reader still owns.
+    unsafe fn on_interrupt(ring: *mut ()) {
+        let ring = ring.cast::<Self>();
+        let book = unsafe { &mut (*ring).book };
+        loop {
+            let k = book.hw;
+            if !book.dma_owned[k] {
+                // Paused at a reader-owned slot.
+                break;
+            }
+            let end = unsafe { Self::end_ptr(ring, k).read_volatile() };
+            if end == 0 {
+                break;
+            }
+            book.hw = (k + 1) % N;
+            if end == Self::data_ptr(ring, k) as u32 {
+                // End-of-packet with nothing received (the LPUART signals one
+                // when the DMA restarts on a stale idle condition). The slot is
+                // free again; so that it does not use up a slot, point the DMA
+                // back at it if it has not started on the next one.
+                unsafe { Self::end_ptr(ring, k).write_volatile(0) };
+                let next_done = book.dma_owned[book.hw] && unsafe { Self::end_ptr(ring, book.hw).read_volatile() } != 0;
+                if !next_done && unsafe { Self::rewind(ring, book, k) } {
+                    book.hw = k;
+                }
+                continue;
+            }
+            book.dma_owned[k] = false;
+            book.queue[(book.head + book.queued) % N] = k;
+            book.queued += 1;
+        }
+        if !book.dma_owned[book.hw] && !book.paused {
+            tcd_regs(book.dma, book.channel).ch_csr().modify(|w| {
+                w.set_erq(false);
+                w.set_earq(false);
+            });
+            book.paused = true;
+        }
+    }
+
+    /// Point the channel back at slot `k`, whose successor it has just loaded,
+    /// if nothing has been written to the successor yet. Returns whether it
+    /// did.
+    ///
+    /// # Safety
+    ///
+    /// Call from the channel ISR of a running ring.
+    unsafe fn rewind(ring: *mut Self, book: &RingBook<N>, k: usize) -> bool {
+        let t = tcd_regs(book.dma, book.channel);
+        t.ch_csr().modify(|w| {
+            w.set_erq(false);
+            w.set_earq(false);
+        });
+        while t.ch_csr().read().active() {
+            core::hint::spin_loop();
+        }
+        let next = (k + 1) % N;
+        let untouched = t.tcd_daddr().read().daddr() == Self::data_ptr(ring, next) as u32
+            && t.tcd_citer_elinkno().read().citer() == LEN as u16;
+        if untouched {
+            // DONE must be clear before a TCD with ESG is loaded.
+            t.ch_csr().modify(|w| w.set_done(true));
+            unsafe {
+                let tcds = (&raw const (*ring).tcds).cast::<Tcd>();
+                DmaChannel::write_tcd(&t, &*tcds.add(k));
+            }
+        }
+        if !book.paused {
+            t.ch_csr().modify(|w| {
+                w.set_erq(true);
+                w.set_earq(true);
+            });
+        }
+        untouched
+    }
+
+    /// Take the oldest filled slot for the reader: its index and length.
+    ///
+    /// # Safety
+    ///
+    /// `ring` must be set up by [`DmaChannel::setup_packet_ring`] and still
+    /// running.
+    pub(crate) unsafe fn pop(ring: *mut Self) -> Option<(usize, usize)> {
+        critical_section::with(|_| {
+            let book = unsafe { &mut (*ring).book };
+            if book.queued == 0 {
+                return None;
+            }
+            let k = book.queue[book.head];
+            book.head = (book.head + 1) % N;
+            book.queued -= 1;
+            let end = unsafe { Self::end_ptr(ring, k).read_volatile() };
+            fence(Ordering::Acquire);
+            Some((k, end.wrapping_sub(Self::data_ptr(ring, k) as u32) as usize))
+        })
+    }
+
+    /// Whether a filled slot is waiting for the reader.
+    ///
+    /// # Safety
+    ///
+    /// As for [`PacketRing::pop`].
+    pub(crate) unsafe fn has_ready(ring: *mut Self) -> bool {
+        critical_section::with(|_| unsafe { (*ring).book.queued } != 0)
+    }
+
+    /// The data of slot `k`, `len` bytes long.
+    ///
+    /// # Safety
+    ///
+    /// Slot `k` must belong to the reader, with `len` from [`PacketRing::pop`].
+    pub(crate) unsafe fn slot_data<'a>(ring: *mut Self, k: usize, len: usize) -> &'a [u8] {
+        unsafe { core::slice::from_raw_parts(Self::data_ptr(ring, k), len) }
+    }
+
+    /// Return reader-owned slot `k` to the DMA, resuming a channel paused on
+    /// it.
+    ///
+    /// # Safety
+    ///
+    /// `ring` must be a running ring, and slot `k` must belong to the reader
+    /// and not be accessed afterwards.
+    pub(crate) unsafe fn release(ring: *mut (), k: usize) {
+        let ring = ring.cast::<Self>();
+        // Reads of the slot must complete before the DMA may refill it.
+        fence(Ordering::Release);
+        critical_section::with(|_| {
+            let book = unsafe { &mut (*ring).book };
+            unsafe { Self::end_ptr(ring, k).write_volatile(0) };
+            book.dma_owned[k] = true;
+            if book.paused && book.dma_owned[book.hw] {
+                book.paused = false;
+                tcd_regs(book.dma, book.channel).ch_csr().modify(|w| {
+                    w.set_erq(true);
+                    w.set_earq(true);
+                });
+            }
+        });
+    }
+}
+
+impl<const N: usize, const LEN: usize> Default for PacketRing<N, LEN> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 struct State {
     /// WaitCell for transfer complete interrupt
     waker: WaitCell,
@@ -2154,6 +2479,10 @@ struct State {
     peripheral_scatter_gather_active: AtomicBool,
     /// Set when final SG completion is observed.
     peripheral_scatter_gather_done: AtomicBool,
+    /// The active [`PacketRing`], or null.
+    packet_ring: AtomicPtr<()>,
+    /// That ring's ISR hook, an `unsafe fn(*mut ())`.
+    packet_ring_hook: AtomicPtr<()>,
 }
 
 impl State {
@@ -2166,6 +2495,8 @@ impl State {
             ping_pong_status: AtomicU32::new(0),
             peripheral_scatter_gather_active: AtomicBool::new(false),
             peripheral_scatter_gather_done: AtomicBool::new(false),
+            packet_ring: AtomicPtr::new(core::ptr::null_mut()),
+            packet_ring_hook: AtomicPtr::new(core::ptr::null_mut()),
         }
     }
 }
@@ -3088,6 +3419,14 @@ pub(crate) unsafe fn on_interrupt(dma: usize, channel: usize) {
         // can be latched as whole-chain completion while that mode is active.
         let wake = if state.peripheral_scatter_gather_active.load(Ordering::Acquire) {
             state.peripheral_scatter_gather_done.store(true, Ordering::Release);
+            let ring = state.packet_ring.load(Ordering::Acquire);
+            if !ring.is_null() {
+                let hook = state.packet_ring_hook.load(Ordering::Relaxed);
+                // SAFETY: `setup_packet_ring` stores the hook for this ring's type
+                // before publishing the ring.
+                let hook: unsafe fn(*mut ()) = unsafe { core::mem::transmute(hook) };
+                unsafe { hook(ring) };
+            }
             true
         } else {
             t.ch_csr().read().done()

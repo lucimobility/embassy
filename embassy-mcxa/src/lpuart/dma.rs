@@ -2,7 +2,7 @@ use embassy_hal_internal::Peri;
 
 use super::*;
 use crate::dma::{
-    Channel, DMA_MAX_TRANSFER_SIZE, DmaChannel, DmaRequest, InvalidParameters, PeripheralReadOperation,
+    Channel, DMA_MAX_TRANSFER_SIZE, DmaChannel, DmaRequest, InvalidParameters, PacketRing, PeripheralReadOperation,
     PeripheralWriteOperation, RingBuffer, TransferOptions,
 };
 use crate::gpio::AnyPin;
@@ -14,6 +14,56 @@ pub struct Dma<'d> {
 }
 impl sealed::Sealed for Dma<'_> {}
 impl Mode for Dma<'_> {}
+
+/// Continuous LPUART receiver that yields one idle-terminated packet per read.
+///
+/// Created by [`LpuartRx::into_packet_dma_rx`]. The DMA fills the slots of a
+/// [`PacketRing`] in turn and moves to the next slot by itself at each packet
+/// boundary, so reception continues between reads. A packet ends after
+/// [`Config::rx_idle_config`] idle characters, or when it fills its `LEN`-byte
+/// slot, in which case the rest of it continues in the next slot.
+///
+/// When every slot holds a packet (unread, or a [`Packet`] still held), the
+/// DMA pauses until the oldest is released, and incoming bytes wait in the
+/// LPUART receive FIFO. If the FIFO overflows first, `read` reports
+/// [`Error::Overrun`]. The pause takes effect in the DMA channel interrupt
+/// handler, so it relies on that interrupt running within one character time
+/// of the slot completing; a packet that ends on idle leaves at least the idle
+/// time before the next byte, but one that fills its slot does not.
+///
+/// Dropping the receiver stops reception.
+pub struct PacketDmaLpuartRx<'r, const N: usize, const LEN: usize> {
+    dma: DmaChannel<'r>,
+    info: &'static Info,
+    request: DmaRequest,
+    ring: *mut PacketRing<N, LEN>,
+    _ring: PhantomData<&'r mut PacketRing<N, LEN>>,
+}
+
+/// A packet received by [`PacketDmaLpuartRx::read`].
+///
+/// It dereferences to the packet's bytes. Dropping it returns its slot to the
+/// DMA.
+pub struct Packet<'p> {
+    data: &'p [u8],
+    ring: *mut (),
+    slot: usize,
+    release: unsafe fn(*mut (), usize),
+}
+
+impl core::ops::Deref for Packet<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.data
+    }
+}
+
+impl Drop for Packet<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.ring, self.slot) };
+    }
+}
 
 /// Buffered DMA receiver using finite, peripheral-paced windows.
 ///
@@ -596,6 +646,35 @@ impl<'a> LpuartRx<'a, Dma<'a>> {
         })
     }
 
+    /// Start continuous packet reception into `ring`.
+    ///
+    /// Returns a receiver whose [`read`](PacketDmaLpuartRx::read) yields one
+    /// packet at a time; see [`PacketDmaLpuartRx`]. Up to `N` packets can
+    /// wait unread; while all `N` slots hold packets, the DMA pauses and the
+    /// LPUART FIFO absorbs incoming bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] if `N < 2`, or if `LEN` is 0 or above
+    /// the DMA transfer limit.
+    pub fn into_packet_dma_rx<'r, const N: usize, const LEN: usize>(
+        &'r mut self,
+        ring: &'r mut PacketRing<N, LEN>,
+    ) -> Result<PacketDmaLpuartRx<'r, N, LEN>, Error> {
+        if N < 2 || LEN == 0 || LEN > DMA_MAX_TRANSFER_SIZE {
+            return Err(Error::InvalidArgument);
+        }
+        let mut rx = PacketDmaLpuartRx {
+            dma: self.mode.dma.reborrow(),
+            info: self.info,
+            request: self.mode.request,
+            ring,
+            _ring: PhantomData,
+        };
+        rx.start()?;
+        Ok(rx)
+    }
+
     /// Set up a finite DMA receive allocation without enabling its request source.
     ///
     /// This method encapsulates all the low-level setup:
@@ -680,6 +759,77 @@ impl<'a> LpuartRx<'a, Dma<'a>> {
             self.mode.dma.set_request_source(self.mode.request);
             self.mode.dma.setup_buffered_read(peri_addr, buf)
         }
+    }
+}
+
+impl<const N: usize, const LEN: usize> PacketDmaLpuartRx<'_, N, LEN> {
+    /// Start reception with every slot empty.
+    fn start(&mut self) -> Result<(), Error> {
+        let regs = self.info.regs();
+        regs.baud().modify(|w| {
+            w.set_rdmae(false);
+            w.set_ridmae(false);
+        });
+        self.dma.stop();
+        unsafe {
+            self.dma.set_request_source(self.request);
+            self.dma
+                .setup_packet_ring(regs.data().as_ptr() as *const u8, self.ring)?;
+        }
+        // A stale IDLE flag would end the first slot before any data arrives.
+        regs.stat().write(|w| w.set_idle(true));
+        regs.baud().modify(|w| {
+            w.set_rdmae(true);
+            w.set_ridmae(true);
+        });
+        unsafe { self.dma.enable_request() };
+        Ok(())
+    }
+
+    /// Wait for the next packet.
+    ///
+    /// Packets are returned in arrival order. Hold the returned [`Packet`] only
+    /// as long as needed: its slot is unavailable to the DMA until it drops.
+    ///
+    /// # Errors
+    ///
+    /// LPUART receive errors, each reported once by the next read after it
+    /// occurs, ahead of any packets still waiting: [`Error::Overrun`] when the
+    /// receive FIFO overflowed (bytes were lost, for example while every slot
+    /// was in use), and framing, noise and parity errors. Reception continues;
+    /// the packet that was arriving at the time may be incomplete.
+    pub async fn read(&mut self) -> Result<Packet<'_>, Error> {
+        loop {
+            check_and_clear_rx_errors(self.info)?;
+            if let Some((slot, len)) = unsafe { PacketRing::pop(self.ring) } {
+                return Ok(Packet {
+                    data: unsafe { PacketRing::slot_data(self.ring, slot, len) },
+                    ring: self.ring.cast(),
+                    slot,
+                    release: PacketRing::<N, LEN>::release,
+                });
+            }
+
+            core::future::poll_fn(|cx| {
+                let _ = self.dma.wait_cell().poll_wait(cx);
+                if unsafe { PacketRing::has_ready(self.ring) } {
+                    core::task::Poll::Ready(())
+                } else {
+                    core::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+}
+
+impl<const N: usize, const LEN: usize> Drop for PacketDmaLpuartRx<'_, N, LEN> {
+    fn drop(&mut self) {
+        self.info.regs().baud().modify(|w| {
+            w.set_rdmae(false);
+            w.set_ridmae(false);
+        });
+        self.dma.stop();
     }
 }
 
