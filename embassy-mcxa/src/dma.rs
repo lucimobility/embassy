@@ -2966,7 +2966,6 @@ impl<'a> DmaChannel<'a> {
             self.setup_circular_read_from_peripheral(
                 peri_addr,
                 buf,
-                false,
                 TransferOptions {
                     half_transfer_interrupt: true,
                     complete_transfer_interrupt: true,
@@ -2982,8 +2981,8 @@ impl<'a> DmaChannel<'a> {
     /// Configure a circular DMA read from a peripheral without taking ownership of
     /// the channel or destination buffer.
     ///
-    /// The destination address wraps after the major loop while the request remains
-    /// enabled. Half and major-loop interrupts may therefore be used as ping-pong
+    /// Each peripheral request moves one word. The destination address wraps after
+    /// the major loop while the request remains enabled. Half and major-loop interrupts may therefore be used as ping-pong
     /// publication points without stopping the channel between buffer halves.
     ///
     /// # Safety
@@ -2996,7 +2995,6 @@ impl<'a> DmaChannel<'a> {
         &mut self,
         peri_addr: *const W,
         buf: &mut [W],
-        software: bool,
         options: TransferOptions,
     ) -> Result<(), InvalidParameters> {
         if buf.is_empty() || buf.len() > DMA_MAX_TRANSFER_SIZE {
@@ -3011,7 +3009,7 @@ impl<'a> DmaChannel<'a> {
                 src_incr: false,
                 dst_incr: true,
                 circular: true,
-                software,
+                software: false,
                 options,
             });
         }
