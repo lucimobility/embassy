@@ -63,6 +63,9 @@ async fn main(_spawner: Spawner) {
     // Clear only the write-1-to-clear flags; STAT also holds configuration.
     regs.stat().write(|w| w.0 = 0xc01f_c000);
 
+    // RX FIFO depth: 4 entries on MCXA, 8 on MCXN.
+    let rx_fifo = 1usize << regs.param().read().rxfifo();
+
     let (tx, rx) = uart.split_ref();
     // Double buffering: two 32-byte slots.
     let mut ring = PacketRing::<2, 32>::new();
@@ -178,20 +181,20 @@ async fn main(_spawner: Spawner) {
     let is = |r: &Result<([u8; 32], usize), Error>, f: &[u8]| matches!(r, Ok((v, n)) if v[..*n] == *f);
 
     // With both slots full and no reader, the DMA pauses and the FIFO holds
-    // a short packet until a slot is released; nothing is lost.
-    let (c, d, e) = (frame(31, FRAME_LEN), frame(32, FRAME_LEN), frame(33, 6));
+    // a packet that fits in it until a slot is released; nothing is lost.
+    let (c, d, e) = (frame(31, FRAME_LEN), frame(32, FRAME_LEN), frame(33, rx_fifo));
     tx.write(&c[..FRAME_LEN]).await.unwrap();
     Timer::after_millis(5).await;
     tx.write(&d[..FRAME_LEN]).await.unwrap();
     Timer::after_millis(5).await;
-    tx.write(&e[..6]).await.unwrap();
+    tx.write(&e[..rx_fifo]).await.unwrap();
     Timer::after_millis(5).await;
     let r1 = next_packet!();
     let r2 = next_packet!();
     let r3 = next_packet!();
     check(
         "pause with all slots full loses nothing",
-        is(&r1, &c[..FRAME_LEN]) && is(&r2, &d[..FRAME_LEN]) && is(&r3, &e[..6]),
+        is(&r1, &c[..FRAME_LEN]) && is(&r2, &d[..FRAME_LEN]) && is(&r3, &e[..rx_fifo]),
     );
 
     // More than the FIFO holds while paused: the overrun is reported first,

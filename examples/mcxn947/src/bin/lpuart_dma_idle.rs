@@ -81,6 +81,9 @@ async fn main(_spawner: Spawner) {
     // FE, PF, MA1F, MA2F); STAT also holds configuration bits.
     regs.stat().write(|w| w.0 = 0xc01f_c000);
 
+    // RX FIFO depth: 4 entries on MCXA, 8 on MCXN.
+    let rx_fifo = 1usize << regs.param().read().rxfifo();
+
     let (tx, rx) = uart.split_ref();
     let mut buf = [0u8; 32];
 
@@ -125,13 +128,18 @@ async fn main(_spawner: Spawner) {
     check("packet lengths 1..31", lengths_ok);
 
     // A packet longer than the buffer: the first read fills it, the next read
-    // returns the rest of the packet.
-    let f = frame(7, 40);
-    let n1 = exchange(tx, rx, &f[..40], Duration::from_millis(1), &mut buf).await;
+    // returns the rest of the packet. Until that read is armed, the rest waits
+    // in the RX FIFO, so it is sized to fit there.
+    let total = buf.len() + rx_fifo;
+    let f = frame(7, total);
+    let n1 = exchange(tx, rx, &f[..total], Duration::from_millis(1), &mut buf).await;
     let first_ok = n1 == 32 && buf[..32] == f[..32];
     let n2 = rx.read_until_idle(&mut buf).await.unwrap();
     check("full buffer returns its length", first_ok);
-    check("rest of packet in next read", n2 == 8 && buf[..8] == f[32..40]);
+    check(
+        "rest of packet in next read",
+        n2 == rx_fifo && buf[..n2] == f[32..total],
+    );
 
     // A gap shorter than the idle time does not split a packet.
     let a = frame(1, 5);
@@ -146,7 +154,10 @@ async fn main(_spawner: Spawner) {
     })
     .await;
     let n = n.unwrap();
-    check("short gap keeps one packet", n == 11 && buf[..5] == a[..5] && buf[5..11] == b[..6]);
+    check(
+        "short gap keeps one packet",
+        n == 11 && buf[..5] == a[..5] && buf[5..11] == b[..6],
+    );
 
     // A gap longer than the idle time ends the packet.
     let (n1, _) = join(rx.read_until_idle(&mut buf), async {
