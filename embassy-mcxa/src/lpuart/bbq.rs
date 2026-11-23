@@ -731,7 +731,7 @@ impl LpuartBbq {
                 buffer_addr: rx_layout.original_addr,
                 buffer_len: rx_layout.original_len,
                 _rx_pins: RxPins {
-                    rx_pin: parts.rx_pin,
+                    rx_pin: Some(parts.rx_pin),
                     rts_pin: parts.rts_pin,
                 },
                 _wg,
@@ -1337,7 +1337,7 @@ impl LpuartBbqRx {
             buffer_addr: rx_layout.original_addr,
             buffer_len: rx_layout.original_len,
             _rx_pins: RxPins {
-                rx_pin: parts.pin,
+                rx_pin: Some(parts.pin),
                 rts_pin: parts.flow_pin,
             },
             _wg,

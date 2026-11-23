@@ -257,6 +257,56 @@ impl<'a> Lpuart<'a, Buffered> {
         )
     }
 
+    /// Create a new buffered single-wire half-duplex LPUART on the TXD pin
+    /// (RM 66.5.2.6.4).
+    ///
+    /// The receiver listens on TXD, which is an input except while the
+    /// transmitter drives it: queuing bytes takes the line, and the interrupt
+    /// handler releases it once the last queued character has shifted out, by
+    /// the time [`Self::flush`] returns. The receiver does not see the
+    /// transmitter's own characters.
+    ///
+    /// TXD gets the pad's pull-up, so the line idles high when neither side
+    /// drives it.
+    ///
+    /// Any external pin will be placed into Disabled state upon Drop.
+    ///
+    /// ## SAFETY
+    ///
+    /// You must NOT call `core::mem::forget` on `Lpuart` if `rx_buffer` or `tx_buffer` are not
+    /// `'static`. This will cause memory corruption.
+    pub fn new_buffered_half_duplex<T: Instance>(
+        _inner: Peri<'a, T>,
+        tx_pin: Peri<'a, impl TxPin<T>>,
+        _irq: impl interrupt::typelevel::Binding<T::Interrupt, BufferedInterruptHandler<T>> + 'a,
+        tx_buffer: &'a mut [u8],
+        rx_buffer: &'a mut [u8],
+        config: Config,
+    ) -> Result<Self, Error> {
+        tx_pin.as_tx();
+        let tx_pin: Peri<'a, AnyPin> = tx_pin.into();
+        // The receiver reads the TXD pad, so it needs the input buffer that
+        // a transmit-only pad leaves off.
+        tx_pin.set_enable_input_buffer(true);
+        tx_pin.set_pull(crate::gpio::Pull::Up);
+
+        let wg = Self::init_buffered::<T>(
+            UART_ALONE,
+            Some(tx_buffer),
+            Some(rx_buffer),
+            config,
+            true,
+            false,
+            false,
+            false,
+        )?;
+        Self::enter_single_wire::<T>();
+        Ok(Self {
+            tx: LpuartTx::new_inner::<T>(tx_pin, None, Buffered, wg.clone()),
+            rx: LpuartRx::new_inner_single_wire::<T>(Buffered, wg),
+        })
+    }
+
     /// Write data asynchronously
     pub async fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
         self.tx.write(buf).await
@@ -427,8 +477,10 @@ impl<'a> LpuartTx<'a, Buffered> {
         let written = starting_len - window.len();
 
         if written > 0 {
-            // Enable TX interrupt to start transmission
+            // Take the line in single-wire mode, then enable the TX interrupt
+            // to start transmission.
             cortex_m::interrupt::free(|_| {
+                single_wire_drive(self.info, self.state);
                 self.info.regs().ctrl().modify(|w| w.set_tie(true));
             });
         }
@@ -689,13 +741,17 @@ impl<T: Instance> crate::interrupt::typelevel::Handler<T::Interrupt> for Buffere
 
         // Handle transmission complete
         if ctrl.tcie() && regs.stat().read().tc() {
-            T::PERF_INT_WAKE_INCR();
-            state.tx_waker.wake();
-
-            // Disable TC interrupt
+            // Disable TC interrupt, and in single-wire mode release the line
+            // unless more bytes were queued since.
             cortex_m::interrupt::free(|_| {
                 regs.ctrl().modify(|w| w.set_tcie(false));
+                if state.tx_buf.is_empty() {
+                    single_wire_release(T::info(), state);
+                }
             });
+
+            T::PERF_INT_WAKE_INCR();
+            state.tx_waker.wake();
         }
     }
 }

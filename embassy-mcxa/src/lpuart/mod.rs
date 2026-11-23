@@ -1,6 +1,6 @@
 use core::cmp::Reverse;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use embassy_hal_internal::atomic_ring_buffer::RingBuffer;
 use embassy_hal_internal::{Peri, PeripheralType};
@@ -43,6 +43,12 @@ pub(crate) struct State {
     rx_waker: WaitCell,
     rx_buf: RingBuffer,
     tx_rx_refmask: TxRxRefMask,
+    /// Functional clock rate in hertz, recorded at construction for baud
+    /// changes.
+    clock_hz: AtomicU32,
+    /// Single-wire half-duplex: TXD carries both directions and `CTRL[TXDIR]`
+    /// turns it around.
+    single_wire: AtomicBool,
 }
 
 /// Value corresponding to either the Tx or the Rx part of the Uart being active.
@@ -100,6 +106,8 @@ impl State {
             rx_waker: WaitCell::new(),
             rx_buf: RingBuffer::new(),
             tx_rx_refmask: TxRxRefMask::new(),
+            clock_hz: AtomicU32::new(0),
+            single_wire: AtomicBool::new(false),
         }
     }
 }
@@ -242,6 +250,23 @@ fn configure_baudrate(info: &'static Info, baudrate_bps: u32, clock_freq: u32) -
     });
 
     Ok(())
+}
+
+/// Run `f` with the transmitter and receiver disabled, as BAUD and the CTRL
+/// frame-format bits require, after the last queued character has been sent.
+/// Characters already in the RX FIFO are kept.
+fn with_transceiver_disabled<R>(info: &'static Info, f: impl FnOnce() -> R) -> R {
+    wait_for_tx_complete(info);
+    let ctrl = info.regs().ctrl().read();
+    let (te, re) = (ctrl.te(), ctrl.re());
+    disable_transceiver(info);
+    while {
+        let ctrl = info.regs().ctrl().read();
+        ctrl.te() || ctrl.re()
+    } {}
+    let result = f();
+    enable_transceiver(info, te, re);
+    result
 }
 
 /// Configure frame format (stop bits, data bits)
@@ -391,6 +416,21 @@ fn calculate_baudrate(baudrate: u32, src_clock_hz: u32) -> Result<(u8, u16), Err
         .min_by_key(|&(diff, osr, _)| (diff, Reverse(osr)))
         .map(|(_, osr, sbr)| (osr as u8, sbr as u16))
         .ok_or(Error::UnsupportedBaudrate)
+}
+
+/// In single-wire mode, drive TXD before transmitting.
+fn single_wire_drive(info: &'static Info, state: &'static State) {
+    if state.single_wire.load(Ordering::Relaxed) {
+        info.regs().ctrl().modify(|w| w.set_txdir(true));
+    }
+}
+
+/// In single-wire mode, release TXD to the receiver. Call once the last
+/// character has shifted out (`STAT[TC]`).
+fn single_wire_release(info: &'static Info, state: &'static State) {
+    if state.single_wire.load(Ordering::Relaxed) {
+        info.regs().ctrl().modify(|w| w.set_txdir(false));
+    }
 }
 
 /// Wait for all transmit operations to complete
@@ -749,15 +789,22 @@ impl<'a> TxPins<'a> {
 }
 
 struct RxPins<'a> {
-    rx_pin: Peri<'a, AnyPin>,
+    /// `None` in single-wire mode, where the receiver listens on TXD.
+    rx_pin: Option<Peri<'a, AnyPin>>,
     rts_pin: Option<Peri<'a, AnyPin>>,
 }
 
 impl<'a> RxPins<'a> {
+    /// Hand back the pins without disabling them. Only BBQ receivers call
+    /// this, and they always own an RX pin.
     #[cfg(not(feature = "_mcxn"))]
     fn take(self) -> (Peri<'a, AnyPin>, Option<Peri<'a, AnyPin>>) {
         unsafe {
-            let rx_pin = self.rx_pin.clone_unchecked();
+            let rx_pin = self
+                .rx_pin
+                .as_ref()
+                .expect("BBQ receivers own an RX pin")
+                .clone_unchecked();
             let rts_pin = self.rts_pin.as_ref().map(|p| p.clone_unchecked());
             core::mem::forget(self);
             (rx_pin, rts_pin)
@@ -776,7 +823,9 @@ impl Drop for TxPins<'_> {
 
 impl Drop for RxPins<'_> {
     fn drop(&mut self) {
-        self.rx_pin.set_as_disabled();
+        if let Some(rx_pin) = &self.rx_pin {
+            rx_pin.set_as_disabled();
+        }
         if let Some(rts_pin) = &self.rts_pin {
             rts_pin.set_as_disabled();
         }
@@ -941,6 +990,7 @@ impl<'a, M: Mode> Lpuart<'a, M> {
         perform_software_reset(T::info());
         disable_transceiver(T::info());
         configure_baudrate(T::info(), config.baudrate_bps, parts.freq)?;
+        T::state().clock_hz.store(parts.freq, Ordering::Relaxed);
         configure_frame_format(T::info(), &config);
         configure_control_settings(T::info(), &config);
         configure_fifo(T::info(), &config);
@@ -952,8 +1002,75 @@ impl<'a, M: Mode> Lpuart<'a, M> {
         // Held until `disable_peripheral` runs for the last dropped half.
         #[cfg(feature = "_mcxn")]
         owner.forget();
+        T::state().single_wire.store(false, Ordering::Relaxed);
 
         Ok(parts.wake_guard)
+    }
+
+    /// Switch an LPUART initialized with its receiver disabled to single-wire
+    /// half-duplex (RM 66.5.2.6.4), then enable the receiver.
+    ///
+    /// The receiver listens on TXD, and TXD starts as an input. Anything the
+    /// receiver latched from its RXD input before the switch is discarded.
+    fn enter_single_wire<T: Instance>() {
+        let info = T::info();
+        with_transceiver_disabled(info, || {
+            info.regs().ctrl().modify(|w| {
+                w.set_loops(true);
+                w.set_rsrc(true);
+                w.set_txdir(false);
+            });
+            info.regs().fifo().modify(|w| w.set_rxflush(true));
+            clear_all_status_flags(info);
+        });
+        T::state().single_wire.store(true, Ordering::Relaxed);
+        enable_transceiver(info, false, true);
+    }
+
+    /// Change the baud rate, keeping the functional clock chosen at
+    /// construction.
+    ///
+    /// Waits for the characters already in the TX FIFO to be sent, then
+    /// briefly disables the transmitter and receiver. In buffered mode, bytes
+    /// still queued in software go out at the new rate; flush first to send
+    /// them at the old one. Fails with [`Error::UnsupportedBaudrate`], leaving
+    /// the rate unchanged, if the functional clock cannot produce `baudrate_bps`
+    /// within 3%.
+    pub fn set_baudrate(&mut self, baudrate_bps: u32) -> Result<(), Error> {
+        let info = self.tx.info;
+        let (osr, sbr) = calculate_baudrate(baudrate_bps, self.tx.state.clock_hz.load(Ordering::Relaxed))?;
+        with_transceiver_disabled(info, || {
+            info.regs().baud().modify(|w| {
+                w.set_osr((osr - 1).into());
+                w.set_sbr(sbr);
+                w.set_bothedge(osr > 3 && osr < 8);
+            })
+        });
+        Ok(())
+    }
+
+    /// Change the parity: `None` disables it, `Some(false)` selects even
+    /// parity and `Some(true)` odd, keeping the data-bit count.
+    ///
+    /// Waits for the TX FIFO to drain as [`Self::set_baudrate`] does. Fails
+    /// with [`Error::InvalidArgument`], leaving the frame unchanged, when the
+    /// frame has nine data bits, since parity would need a tenth bit.
+    pub fn set_parity(&mut self, parity_mode: Option<bool>) -> Result<(), Error> {
+        let info = self.tx.info;
+        let ctrl = info.regs().ctrl().read();
+        let nine_data_bits = ctrl.m() && !ctrl.pe();
+        if nine_data_bits && parity_mode.is_some() {
+            return Err(Error::InvalidArgument);
+        }
+        with_transceiver_disabled(info, || {
+            info.regs().ctrl().modify(|w| {
+                // With parity, M adds the parity bit to the eight data bits.
+                w.set_m(nine_data_bits || parity_mode.is_some());
+                w.set_pe(parity_mode.is_some());
+                w.set_pt(parity_mode.unwrap_or(false));
+            })
+        });
+        Ok(())
     }
 
     /// Split the Lpuart into a transmitter and receiver
@@ -988,6 +1105,23 @@ impl<'a, M: Mode> LpuartTx<'a, M> {
 }
 
 impl<'a, M: Mode> LpuartRx<'a, M> {
+    /// A receiver without its own pin, listening on TXD in single-wire mode.
+    fn new_inner_single_wire<T: Instance>(mode: M, _wg: Option<WakeGuard>) -> Self {
+        T::state().tx_rx_refmask.set_active(TxRxRef::Rx);
+
+        Self {
+            info: T::info(),
+            state: T::state(),
+            mode,
+            _rx_pins: RxPins {
+                rx_pin: None,
+                rts_pin: None,
+            },
+            _wg,
+            _phantom: PhantomData,
+        }
+    }
+
     fn new_inner<T: Instance>(
         rx_pin: Peri<'a, AnyPin>,
         rts_pin: Option<Peri<'a, AnyPin>>,
@@ -1000,7 +1134,10 @@ impl<'a, M: Mode> LpuartRx<'a, M> {
             info: T::info(),
             state: T::state(),
             mode,
-            _rx_pins: RxPins { rx_pin, rts_pin },
+            _rx_pins: RxPins {
+                rx_pin: Some(rx_pin),
+                rts_pin,
+            },
             _wg,
             _phantom: PhantomData,
         }

@@ -79,6 +79,40 @@ impl<'a> Lpuart<'a, Blocking> {
         })
     }
 
+    /// Create a new blocking single-wire half-duplex LPUART on the TXD pin
+    /// (RM 66.5.2.6.4).
+    ///
+    /// The receiver listens on TXD, which is an input except while the
+    /// transmitter drives it: writes take the line and release it once the
+    /// last character has shifted out, so [`Self::blocking_write`] returns with
+    /// the line released. After a non-blocking [`Self::write`], the line is
+    /// released by the [`Self::flush`] or [`Self::blocking_flush`] that
+    /// completes. The receiver does not see the transmitter's own characters.
+    ///
+    /// TXD gets the pad's pull-up, so the line idles high when neither side
+    /// drives it.
+    ///
+    /// Any external pin will be placed into Disabled state upon Drop.
+    pub fn new_blocking_half_duplex<T: Instance>(
+        _inner: Peri<'a, T>,
+        tx_pin: Peri<'a, impl TxPin<T>>,
+        config: Config,
+    ) -> Result<Self, Error> {
+        tx_pin.as_tx();
+        let tx_pin: Peri<'a, AnyPin> = tx_pin.into();
+        // The receiver reads the TXD pad, so it needs the input buffer that
+        // a transmit-only pad leaves off.
+        tx_pin.set_enable_input_buffer(true);
+        tx_pin.set_pull(crate::gpio::Pull::Up);
+
+        let wg = Self::init::<T>(true, false, false, false, config)?;
+        Self::enter_single_wire::<T>();
+        Ok(Self {
+            tx: LpuartTx::new_inner::<T>(tx_pin, None, Blocking, wg.clone()),
+            rx: LpuartRx::new_inner_single_wire::<T>(Blocking, wg),
+        })
+    }
+
     /// Read data from LPUART RX blocking execution until the buffer is filled
     pub fn blocking_read(&mut self, buf: &mut [u8]) -> Result<(), Error> {
         self.rx.blocking_read(buf)
@@ -159,6 +193,7 @@ impl<'a> LpuartTx<'a, Blocking> {
     }
 
     fn write_byte_internal(&mut self, byte: u8) -> Result<(), Error> {
+        single_wire_drive(self.info, self.state);
         self.info.regs().data().modify(|w| w.0 = u32::from(byte));
 
         Ok(())
@@ -178,9 +213,16 @@ impl<'a> LpuartTx<'a, Blocking> {
     }
 
     /// Write data to LPUART TX blocking execution until all data is sent.
+    ///
+    /// In single-wire mode this also waits for the last character to shift
+    /// out and releases the line.
     pub fn blocking_write(&mut self, buf: &[u8]) -> Result<(), Error> {
         for x in buf {
             self.blocking_write_byte(*x)?;
+        }
+
+        if self.state.single_wire.load(Ordering::Relaxed) {
+            self.blocking_flush()?;
         }
 
         Ok(())
@@ -210,6 +252,7 @@ impl<'a> LpuartTx<'a, Blocking> {
             // Wait for transmission to complete
         }
 
+        single_wire_release(self.info, self.state);
         Ok(())
     }
 
@@ -225,6 +268,7 @@ impl<'a> LpuartTx<'a, Blocking> {
             return Err(Error::TxBusy);
         }
 
+        single_wire_release(self.info, self.state);
         Ok(())
     }
 }
