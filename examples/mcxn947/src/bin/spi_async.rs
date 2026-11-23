@@ -16,7 +16,9 @@ bind_interrupts!(struct Irqs {
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
-    let p = hal::init(hal::config::Config::default());
+    let mut config = hal::config::Config::default();
+    config.clock_cfg.main_clock = hal::clocks::config::MainClock::Pll0At150m;
+    let p = hal::init(config);
 
     defmt::info!("SPI loopback: connect P0_24 (SDO) to P0_26 (SDI, J2[10])");
 

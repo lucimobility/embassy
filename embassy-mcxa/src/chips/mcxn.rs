@@ -3,7 +3,7 @@
 use crate::Peripherals;
 use crate::interrupt::InterruptExt;
 
-/// Initialize the supported CPU0/FRO12/output/OSTIMER slice once.
+/// Initialize CPU0's clocks, GPIO, the OSTIMER time driver and DMA once.
 pub fn init(config: crate::config::Config) -> Peripherals {
     critical_section::with(|_| {
         crate::clocks::init(config.clock_cfg).unwrap();

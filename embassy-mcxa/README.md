@@ -17,8 +17,14 @@ this does not equate their security/ROM behavior, electrical limits, memory
 capacity, or errata. Use a linker memory layout appropriate for the actual chip
 and pins bonded on the actual package.
 
-The initial profile supports the primary core with FRO12 at 12 MHz, a 3 MHz
-slow bus, the 1 MHz OSTIMER time driver, and blocking and async GPIO on every
+The primary core runs from one of two `clocks::config::MainClock` profiles:
+FRO12 at 12 MHz (the default) with the inherited core voltage and flash wait
+states, or PLL0 at 150 MHz from FIRC's 48 MHz output. The 150 MHz profile raises
+the core rail to 1.2 V and sets three flash wait states first, and disables the
+VDD_CORE glitch detectors' chip reset, as NXP's startup code does, since
+changing the rail would otherwise trip it. The slow bus runs at a quarter of
+the system clock. Every profile has the 1 MHz OSTIMER time driver, and blocking
+and async GPIO on every
 pad in the chip's PAC metadata. Async GPIO routes each pin's events to its
 port's first interrupt line, so bind `GPIOn0` (e.g. `GPIO00 =>
 gpio::InterruptHandler<peripherals::GPIO0>`); `GPIOn1` is not used. PORT5 pads (the VBAT domain) have no drive-strength or

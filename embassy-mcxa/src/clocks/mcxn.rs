@@ -1,22 +1,54 @@
-//! Initial MCXN clock support: CPU0 on FRO12, without voltage scaling or deep sleep.
+//! MCXN clock support for CPU0, without deep sleep.
 //!
-//! The fixed profile uses SIRC at 12 MHz and clk_1m at 1 MHz. Keep inherited
-//! supply, SRAM ECC and flash wait states. Identical register maps do not imply
-//! identical electrical limits, ROM/security behavior, or silicon errata.
+//! [`config::MainClock`] selects one of a fixed set of `main_clk` operating
+//! points. Each one fixes its source, core voltage and flash wait states
+//! together, so a frequency cannot be paired with a rail that does not support
+//! it. `clk_1m` runs at 1 MHz in every profile.
+//!
+//! [`config::MainClock::Fro12m`] keeps the inherited supply and flash wait
+//! states. [`config::MainClock::Pll0At150m`] raises them: with `main_clk`
+//! parked on FRO12, it disables the glitch detectors' chip reset, raises the
+//! core rail to 1.2 V, sets three flash wait states, retimes the SRAM, brings
+//! up FIRC at 48 MHz and PLL0 at 150 MHz, then attaches PLL0 (RM 37.3.2).
 
 use core::cell::RefCell;
 
 use cortex_m::peripheral::SCB;
 
+pub use self::power::CoreVoltage;
 use crate::pac;
 
-/// Configuration of the fixed MCXN clock profile.
+mod pll;
+mod power;
+
+/// Configuration of the MCXN clock profile.
 pub mod config {
-    /// Fixed FRO12 profile. No unsupported clock choices are accepted or ignored.
+    /// The source and rate of `main_clk`, and so of the CPU.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[non_exhaustive]
-    pub struct ClocksConfig {}
+    pub enum MainClock {
+        /// FRO12 (SIRC) at 12 MHz, with the inherited core voltage and flash
+        /// wait states.
+        #[default]
+        Fro12m,
+        /// PLL0 at 150 MHz from FIRC at 48 MHz, with the core rail at 1.2 V
+        /// (overdrive). FIRC, and so `fro_hf`, stays at 48 MHz.
+        ///
+        /// This disables the VDD_CORE glitch detectors' chip reset, as NXP's
+        /// startup code does on every MCXN part: changing the rail would
+        /// otherwise reset the chip.
+        Pll0At150m,
+    }
+
+    /// MCXN clock configuration.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[non_exhaustive]
+    pub struct ClocksConfig {
+        /// What drives `main_clk`.
+        pub main_clock: MainClock,
+    }
 }
 
 /// A nominal clock frequency established by source/divider readback.
@@ -29,18 +61,23 @@ pub struct Clock {
     pub frequency: u32,
 }
 
-/// Clocks available in the initial, non-deep-sleep MCXN profile.
+/// Clocks available in the non-deep-sleep MCXN profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Clocks {
-    /// Main clock before the AHB divider; nominally 12 MHz in this profile.
+    /// Main clock before the AHB divider.
     pub main_clk: Clock,
-    /// Primary CPU/system/AHB clock after the AHB divider; nominally 12 MHz.
+    /// Primary CPU/system/AHB clock after the AHB divider.
     pub cpu_system_clk: Clock,
     /// Slow peripheral-bus clock, fixed at one quarter of the system clock.
     pub slow_clk: Clock,
     /// Independent 1 MHz FRO12 output used by the OSTIMER time driver.
     pub clk_1m: Clock,
+    /// PLL0's output, when the profile brought it up.
+    pub pll0_clk: Option<Clock>,
+    /// The core rail voltage, as read back after initialization. `None` if
+    /// the enabled regulator reports a reserved level.
+    pub core_voltage: Option<CoreVoltage>,
 }
 
 /// Startup phase retained in diagnostics when hardware does not settle.
@@ -56,6 +93,14 @@ pub enum ClockPhase {
     AhbDivider,
     /// Release and stabilize the fixed slow-clock divider.
     SlowDivider,
+    /// Raise the SPC core regulators' voltage.
+    CoreVoltage,
+    /// Retime the SRAM for the core voltage.
+    SramVoltage,
+    /// Enable and validate the fast internal oscillator (FIRC).
+    Firc,
+    /// Configure and lock PLL0.
+    Pll0,
     /// Enable or disable a peripheral's register-interface clock.
     PeripheralGate,
     /// Assert, release, or verify a peripheral reset.
@@ -69,6 +114,10 @@ impl core::fmt::Display for ClockPhase {
             Self::MainSource => "main clock source selection",
             Self::AhbDivider => "AHB divider setup",
             Self::SlowDivider => "slow clock divider setup",
+            Self::CoreVoltage => "core voltage change",
+            Self::SramVoltage => "SRAM voltage change",
+            Self::Firc => "FIRC setup",
+            Self::Pll0 => "PLL0 setup",
             Self::PeripheralGate => "peripheral clock gating",
             Self::PeripheralReset => "peripheral reset",
         })
@@ -130,8 +179,8 @@ pub(crate) fn wait(phase: ClockPhase, mut ready: impl FnMut() -> bool) -> Result
     Err(ClockError::Timeout(phase))
 }
 
-/// Establish the fixed FRO12 profile exactly once.
-pub fn init(_config: config::ClocksConfig) -> Result<(), ClockError> {
+/// Establish the configured clock profile exactly once.
+pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
     critical_section::with(|cs| {
         if CLOCKS.borrow_ref(cs).is_some() {
             return Err(ClockError::AlreadyInitialized);
@@ -169,11 +218,11 @@ pub fn init(_config: config::ClocksConfig) -> Result<(), ClockError> {
             return Err(ClockError::InvalidReadback(ClockPhase::Sirc));
         }
 
-        // No regulator, SRAM-voltage or flash-wait-state write is needed for
-        // this conservative profile. Retain adequate inherited flash timing
-        // across the source/divider transition, including after downclocking.
-        scg.rccr().modify(|w| w.set_scs(2u8.into()));
-        wait(ClockPhase::MainSource, || scg.csr().read().scs().to_bits() == 2)?;
+        // Park on FRO12, which is valid at every core voltage and wait-state
+        // count, so the steps below cannot under-clock the flash or load the
+        // regulator while it moves. The FRO12 profile stays here with the
+        // inherited voltage and flash timing, which suffice at 12 MHz.
+        attach(SCS_SIRC)?;
         syscon.ahbclkdiv().modify(|w| w.set_div(0));
         wait(ClockPhase::AhbDivider, || !syscon.ahbclkdiv().read().unstab())?;
         syscon.slowclkdiv().modify(|w| {
@@ -181,6 +230,26 @@ pub fn init(_config: config::ClocksConfig) -> Result<(), ClockError> {
             w.set_halt(false);
         });
         wait(ClockPhase::SlowDivider, || !syscon.slowclkdiv().read().unstab())?;
+
+        let (main_hz, scs, pll0_clk) = match config.main_clock {
+            config::MainClock::Fro12m => (SIRC_HZ, SCS_SIRC, None),
+            config::MainClock::Pll0At150m => {
+                let voltage = power::CoreVoltage::Over;
+                let rwsc = power::flash_wait_states(voltage, pll::PLL0_HZ)
+                    .ok_or(ClockError::InvalidReadback(ClockPhase::MainSource))?;
+                power::disable_glitch_reset();
+                power::raise_core_voltage(voltage)?;
+                if power::core_voltage().is_none_or(|v| power::max_system_clk_hz(v) < pll::PLL0_HZ) {
+                    return Err(ClockError::InvalidReadback(ClockPhase::CoreVoltage));
+                }
+                power::raise_flash_wait_states(rwsc);
+                power::set_sram_voltage(voltage)?;
+                pll::configure_firc_48m()?;
+                let hz = pll::configure_pll0_150m()?;
+                attach(SCS_PLL0)?;
+                (hz, SCS_PLL0, Some(Clock { frequency: hz }))
+            }
+        };
 
         // Establish ordinary WFE idle, not A's deep-sleep/FLASHWAKE policy.
         // As in the A clock driver, do not call Peripherals::steal(): it marks
@@ -202,21 +271,40 @@ pub fn init(_config: config::ClocksConfig) -> Result<(), ClockError> {
 
         let divider = syscon.ahbclkdiv().read();
         let slow = syscon.slowclkdiv().read();
-        if scg.csr().read().scs().to_bits() != 2 || divider.div() != 0 {
+        if scg.csr().read().scs().to_bits() != scs || divider.div() != 0 {
             return Err(ClockError::InvalidReadback(ClockPhase::MainSource));
         }
         if slow.halt() || slow.reset() {
             return Err(ClockError::InvalidReadback(ClockPhase::SlowDivider));
         }
-        let system = 12_000_000 / (u32::from(divider.div()) + 1);
+        let system = main_hz / (u32::from(divider.div()) + 1);
         *CLOCKS.borrow_ref_mut(cs) = Some(Clocks {
-            main_clk: Clock { frequency: 12_000_000 },
+            main_clk: Clock { frequency: main_hz },
             cpu_system_clk: Clock { frequency: system },
             slow_clk: Clock { frequency: system / 4 },
             clk_1m: Clock { frequency: 1_000_000 },
+            pll0_clk,
+            core_voltage: power::core_voltage(),
         });
         Ok(())
     })
+}
+
+/// FRO12 (SIRC) rate.
+const SIRC_HZ: u32 = 12_000_000;
+/// `RCCR[SCS]`/`CSR[SCS]` value for SIRC.
+const SCS_SIRC: u8 = 2;
+/// `RCCR[SCS]`/`CSR[SCS]` value for PLL0.
+const SCS_PLL0: u8 = 5;
+
+/// Request a `main_clk` source and wait until `CSR[SCS]` reports it in use.
+fn attach(scs: u8) -> Result<(), ClockError> {
+    let scg = pac::SCG0;
+    scg.rccr().modify(|w| w.set_scs(scs.into()));
+    wait(ClockPhase::MainSource, || scg.csr().read().scs().to_bits() == scs)?;
+    cortex_m::asm::dsb();
+    cortex_m::asm::isb();
+    Ok(())
 }
 
 /// Read the clock snapshot only after successful hardware initialization.

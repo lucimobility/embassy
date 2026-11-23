@@ -9,7 +9,9 @@ use panic_probe as _;
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
-    let p = hal::init(hal::config::Config::default());
+    let mut config = hal::config::Config::default();
+    config.clock_cfg.main_clock = hal::clocks::config::MainClock::Pll0At150m;
+    let p = hal::init(config);
 
     defmt::info!("I2C scan");
 

@@ -43,7 +43,9 @@ fn frame(seq: u32, len: usize) -> [u8; 64] {
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
-    let p = hal::init(hal::config::Config::default());
+    let mut config = hal::config::Config::default();
+    config.clock_cfg.main_clock = hal::clocks::config::MainClock::Pll0At150m;
+    let p = hal::init(config);
 
     let config = Config {
         baudrate_bps: 115_200,
