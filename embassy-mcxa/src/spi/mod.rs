@@ -5,7 +5,6 @@ use maitake_sync::WaitCell;
 use crate::clocks::Gate;
 #[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::LpspiConfig;
-#[cfg(not(feature = "_mcxn"))]
 use crate::dma::{DmaChannel, DmaRequest};
 use crate::gpio::GpioPin;
 use crate::{interrupt, pac};
@@ -37,9 +36,7 @@ pub(crate) trait SealedInstance: InstanceGate {
     const CLOCK_INSTANCE: crate::clocks::periph_helpers::LpspiInstance;
     const PERF_INT_INCR: fn();
     const PERF_INT_WAKE_INCR: fn();
-    #[cfg(not(feature = "_mcxn"))]
     const TX_DMA_REQUEST: DmaRequest;
-    #[cfg(not(feature = "_mcxn"))]
     const RX_DMA_REQUEST: DmaRequest;
     /// `n` of the `LP_FLEXCOMMn` that hosts this LPSPI.
     #[cfg(feature = "_mcxn")]
@@ -127,9 +124,7 @@ macro_rules! impl_lpspi_instance {
                     = $crate::clocks::periph_helpers::LpspiInstance::[<Lpspi $n>];
                 const PERF_INT_INCR: fn() = $crate::perf_counters::[<incr_interrupt_spi $n>];
                 const PERF_INT_WAKE_INCR: fn() = $crate::perf_counters::[<incr_interrupt_spi $n _wake>];
-                #[cfg(not(feature = "_mcxn"))]
                 const TX_DMA_REQUEST: $crate::dma::DmaRequest = $crate::dma::DmaRequest::[<Lpspi $n Tx>];
-                #[cfg(not(feature = "_mcxn"))]
                 const RX_DMA_REQUEST: $crate::dma::DmaRequest = $crate::dma::DmaRequest::[<Lpspi $n Rx>];
                 #[cfg(feature = "_mcxn")]
                 const FLEXCOMM_INDEX: usize = $n;
@@ -206,18 +201,14 @@ impl Mode for Async {}
 impl AsyncMode for Async {}
 
 /// DMA mode.
-#[cfg(not(feature = "_mcxn"))]
 pub struct Dma<'d> {
     tx_dma: DmaChannel<'d>,
     rx_dma: DmaChannel<'d>,
     rx_request: DmaRequest,
     tx_request: DmaRequest,
 }
-#[cfg(not(feature = "_mcxn"))]
 impl sealed::Sealed for Dma<'_> {}
-#[cfg(not(feature = "_mcxn"))]
 impl Mode for Dma<'_> {}
-#[cfg(not(feature = "_mcxn"))]
 impl AsyncMode for Dma<'_> {}
 
 #[doc(hidden)]

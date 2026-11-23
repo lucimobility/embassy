@@ -1,9 +1,7 @@
 //! LPSPI Controller Driver.
 
 use core::marker::PhantomData;
-#[cfg(not(feature = "_mcxn"))]
 use core::mem::DropGuard;
-#[cfg(not(feature = "_mcxn"))]
 use core::sync::atomic::{Ordering, fence};
 
 use embassy_embedded_hal::SetConfig;
@@ -11,7 +9,6 @@ use embassy_hal_internal::Peri;
 pub use embedded_hal_1::spi::{MODE_0, MODE_1, MODE_2, MODE_3, Mode, Phase, Polarity};
 use nxp_pac::lpspi::{Pcspol, Pincfg, Prescale};
 
-#[cfg(not(feature = "_mcxn"))]
 use super::Dma;
 use super::{Async, AsyncMode, Blocking, Info, Instance, Mode as IoMode, SckPin, SdiPin, SdoPin};
 #[cfg(not(feature = "_mcxn"))]
@@ -22,7 +19,6 @@ use crate::clocks::periph_helpers::LpspiClockSel;
 #[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::{Div4, LpspiConfig};
 use crate::clocks::{ClockError, WakeGuard};
-#[cfg(not(feature = "_mcxn"))]
 use crate::dma::{Channel, DMA_MAX_TRANSFER_SIZE, DmaChannel, TransferOptions};
 use crate::gpio::{AnyPin, SealedPin};
 use crate::interrupt;
@@ -59,7 +55,6 @@ pub enum IoError {
     Other,
 }
 
-#[cfg(not(feature = "_mcxn"))]
 impl From<crate::dma::InvalidParameters> for IoError {
     fn from(_value: crate::dma::InvalidParameters) -> Self {
         IoError::Other
@@ -165,8 +160,7 @@ pub struct Spi<'d, M: IoMode> {
     _miso: Option<Peri<'d, AnyPin>>,
     _mosi: Option<Peri<'d, AnyPin>>,
     _freq: u32,
-    // Holds the DMA channels in DMA modes, which MCXN does not have yet.
-    #[cfg_attr(feature = "_mcxn", allow(dead_code))]
+    // Holds the DMA channels in DMA mode.
     mode: M,
     _wg: Option<WakeGuard>,
     #[cfg(feature = "_mcxn")]
@@ -561,7 +555,6 @@ impl<'d> Spi<'d, Async> {
     }
 }
 
-#[cfg(not(feature = "_mcxn"))]
 impl<'d> Spi<'d, Dma<'d>> {
     /// Create a SPI driver in async mode.
     pub fn new_async_with_dma<T: Instance>(
@@ -1171,7 +1164,6 @@ impl<'d> AsyncEngine for Spi<'d, Async> {
     }
 }
 
-#[cfg(not(feature = "_mcxn"))]
 impl<'d> AsyncEngine for Spi<'d, Dma<'d>> {
     async fn async_read_internal(&mut self, data: &mut [u8]) -> Result<(), IoError> {
         if data.is_empty() {

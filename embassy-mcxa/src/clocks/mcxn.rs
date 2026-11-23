@@ -48,6 +48,11 @@ pub mod config {
     pub struct ClocksConfig {
         /// What drives `main_clk`.
         pub main_clock: MainClock,
+        /// Run `fro_hf_div`, FIRC's 48 MHz output divided by this divisor
+        /// (`FROHFDIV`), for peripherals that select it, such as
+        /// [`FlexcommClockSel::FroHfDiv`](super::periph_helpers::FlexcommClockSel::FroHfDiv).
+        /// `None` leaves the divider halted, as at reset.
+        pub fro_hf_div: Option<super::periph_helpers::Div8>,
     }
 }
 
@@ -75,6 +80,8 @@ pub struct Clocks {
     pub clk_1m: Clock,
     /// PLL0's output, when the profile brought it up.
     pub pll0_clk: Option<Clock>,
+    /// FIRC's 48 MHz output through `FROHFDIV`, when configured.
+    pub fro_hf_div: Option<Clock>,
     /// The core rail voltage, as read back after initialization. `None` if
     /// the enabled regulator reports a reserved level.
     pub core_voltage: Option<CoreVoltage>,
@@ -101,6 +108,8 @@ pub enum ClockPhase {
     Firc,
     /// Configure and lock PLL0.
     Pll0,
+    /// Start the `FROHFDIV` divider.
+    FroHfDiv,
     /// Enable or disable a peripheral's register-interface clock.
     PeripheralGate,
     /// Assert, release, or verify a peripheral reset.
@@ -118,6 +127,7 @@ impl core::fmt::Display for ClockPhase {
             Self::SramVoltage => "SRAM voltage change",
             Self::Firc => "FIRC setup",
             Self::Pll0 => "PLL0 setup",
+            Self::FroHfDiv => "fro_hf_div setup",
             Self::PeripheralGate => "peripheral clock gating",
             Self::PeripheralReset => "peripheral reset",
         })
@@ -147,6 +157,8 @@ pub enum ClockError {
     /// a different functional clock from the one the first programmed.
     /// Contains `n`.
     FlexcommClockMismatch(u8),
+    /// A peripheral selected a clock source that [`init`] did not enable.
+    SourceDisabled,
 }
 
 impl core::fmt::Display for ClockError {
@@ -159,6 +171,7 @@ impl core::fmt::Display for ClockError {
             Self::InvalidReadback(phase) => write!(f, "invalid readback during {phase}"),
             Self::FlexcommInUse(n) => write!(f, "LP_FLEXCOMM{n} is in use by another personality"),
             Self::FlexcommClockMismatch(n) => write!(f, "LP_FLEXCOMM{n} is shared with a different functional clock"),
+            Self::SourceDisabled => f.write_str("the selected clock source is not enabled"),
         }
     }
 }
@@ -269,6 +282,27 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
         cortex_m::asm::dsb();
         cortex_m::asm::isb();
 
+        let fro_hf_div = match config.fro_hf_div {
+            None => None,
+            Some(div) => {
+                // The PLL0 profile already runs FIRC at 48 MHz. Otherwise it
+                // is set up here, which is safe while FRO12 drives main_clk.
+                if pll0_clk.is_none() {
+                    pll::configure_firc_48m()?;
+                }
+                // FROHFDIV has no RESET field, and a write clears HALT.
+                let reg = syscon.frohfdiv();
+                reg.write(|w| w.set_div(div.into_bits()));
+                wait(ClockPhase::FroHfDiv, || !reg.read().unstab())?;
+                if reg.read().div() != div.into_bits() {
+                    return Err(ClockError::InvalidReadback(ClockPhase::FroHfDiv));
+                }
+                Some(Clock {
+                    frequency: pll::FIRC_48M_HZ / div.into_divisor(),
+                })
+            }
+        };
+
         let divider = syscon.ahbclkdiv().read();
         let slow = syscon.slowclkdiv().read();
         if scg.csr().read().scs().to_bits() != scs || divider.div() != 0 {
@@ -284,6 +318,7 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
             slow_clk: Clock { frequency: system / 4 },
             clk_1m: Clock { frequency: 1_000_000 },
             pll0_clk,
+            fro_hf_div,
             core_voltage: power::core_voltage(),
         });
         Ok(())
@@ -442,25 +477,31 @@ pub mod periph_helpers {
     /// `LP_FLEXCOMMn` functional clock source (`FCCLKSELn`), shared by the
     /// LPUART, LPSPI and LPI2C personalities.
     ///
-    /// Only sources that the fixed FRO12 profile keeps running are offered.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[non_exhaustive]
     pub enum FlexcommClockSel {
         /// FRO 12 MHz.
         Fro12m,
+        /// `fro_hf_div`: FIRC's 48 MHz output through `FROHFDIV`. Requires
+        /// [`ClocksConfig::fro_hf_div`](super::config::ClocksConfig::fro_hf_div).
+        FroHfDiv,
     }
 
     impl FlexcommClockSel {
         const fn sel_bits(self) -> u8 {
             match self {
                 Self::Fro12m => 2,
+                Self::FroHfDiv => 3,
             }
         }
 
-        const fn freq(self) -> u32 {
+        fn freq(self) -> Result<u32, ClockError> {
             match self {
-                Self::Fro12m => 12_000_000,
+                Self::Fro12m => Ok(12_000_000),
+                Self::FroHfDiv => super::with_clocks(|c| c.fro_hf_div.map(|c| c.frequency))
+                    .flatten()
+                    .ok_or(ClockError::SourceDisabled),
             }
         }
     }
@@ -682,6 +723,7 @@ pub mod periph_helpers {
         source: FlexcommClockSel,
         div: Div8,
     ) -> Result<(PreEnableParts, FlexcommOwner), ClockError> {
+        let source_hz = source.freq()?;
         let claim = claim_flexcomm(index, function)?;
         let owner = FlexcommOwner {
             index: index as u8,
@@ -736,7 +778,7 @@ pub mod periph_helpers {
 
         Ok((
             PreEnableParts {
-                freq: source.freq() / div.into_divisor(),
+                freq: source_hz / div.into_divisor(),
                 wake_guard: None,
             },
             owner,

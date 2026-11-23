@@ -34,13 +34,14 @@ in reset.
 
 LPUART0-9, LPI2C0-9 (controller and target) and LPSPI0-9 (controller) use the
 MCXA drivers in blocking and interrupt-driven modes: buffered for LPUART,
-async for LPI2C and LPSPI. LPUART also has its DMA mode, on the DMA0_CHn and
-DMA1_CHn channels of the two eDMA controllers; LPI2C and LPSPI DMA modes, and
-LPUART's BBQ mode, are not available on MCXN. Bind `LP_FLEXCOMMn` to the
-instance's handler. The functional clock is
-FRO12M through the 8-bit `FLEXCOMMCLKDIVn`
-(`clocks::periph_helpers::{FlexcommClockSel, Div8}`), and MCXN's LPUART has no
-TXD/RXD swap.
+async for LPI2C and LPSPI. LPUART and LPSPI also have their DMA modes, on the
+DMA0_CHn and DMA1_CHn channels of the two eDMA controllers; LPI2C's DMA mode
+and LPUART's BBQ mode are not available on MCXN. Bind `LP_FLEXCOMMn` to the
+instance's handler. The functional clock is FRO12M or `fro_hf_div` (FIRC's
+48 MHz output through `FROHFDIV`, enabled by `ClocksConfig::fro_hf_div`),
+through the 8-bit `FLEXCOMMCLKDIVn`
+(`clocks::periph_helpers::{FlexcommClockSel, Div8}`). LPSPI needs `fro_hf_div`
+for SCK above 6 MHz. MCXN's LPUART has no TXD/RXD swap.
 
 Each `LP_FLEXCOMMn` hosts LPUARTn, LPSPIn and LPI2Cn behind one `PSELID`
 personality. Constructing a driver claims the flexcomm for its function. While
