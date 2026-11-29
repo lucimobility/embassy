@@ -1,4 +1,8 @@
-//! ADC driver
+//! LPADC driver.
+//!
+//! On MCXN, ADC channels have an A side and a B side: a pin's channel is
+//! converted on the side its pin routes to. Gain calibration covers both
+//! sides, and conversion results go to FIFO 0.
 use core::marker::PhantomData;
 use core::ops::{Deref, RangeInclusive};
 
@@ -6,11 +10,19 @@ use embassy_hal_internal::{Peri, PeripheralType};
 use maitake_sync::WaitCell;
 use nxp_pac::adc::TcompIe;
 
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::{AdcClockSel, AdcConfig, Div4, PreEnableParts};
-use crate::clocks::{ClockError, Gate, PoweredClock, WakeGuard, enable_and_reset};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::periph_helpers::{AdcClockSel, Div8, PreEnableParts};
+use crate::clocks::{ClockError, Gate, WakeGuard};
+#[cfg(not(feature = "_mcxn"))]
+use crate::clocks::{PoweredClock, enable_and_reset};
+#[cfg(feature = "_mcxn")]
+use crate::gpio::Mux;
 use crate::gpio::{AnyPin, GpioPin, SealedPin};
 use crate::interrupt::typelevel::{Handler, Interrupt};
 use crate::pac::adc::{CalAvgs as Avgs, CalAvgs, Cmpen, Loop as HwLoop, Next, Refsel, Sts, Tcmd, Tpri, Tprictrl};
+#[cfg(not(feature = "_mcxn"))]
 use crate::pac::port::Mux;
 use crate::pac::{self};
 
@@ -68,7 +80,8 @@ pub struct Config {
     /// Reference voltage source selection
     pub reference_voltage_source: ReferenceVoltage,
 
-    /// Power mode: `false` selects low power and `true` selects high power.
+    /// Power mode: `false` selects low power and `true` selects high power
+    /// (on MCXN, the lowest and highest `CFG[PWRSEL]` settings).
     pub power_level_mode: bool,
 
     /// Trigger priority policy for handling multiple triggers
@@ -83,13 +96,19 @@ pub struct Config {
     pub conv_pause_delay: Option<u16>,
 
     /// Power configuration (normal/deep sleep behavior)
+    #[cfg(not(feature = "_mcxn"))]
     pub power: PoweredClock,
 
     /// ADC clock source selection
     pub source: AdcClockSel,
 
     /// Clock divider for ADC clock
+    #[cfg(not(feature = "_mcxn"))]
     pub div: Div4,
+
+    /// Clock divider for the ADC clock (`ADCnCLKDIV`)
+    #[cfg(feature = "_mcxn")]
+    pub div: Div8,
 }
 
 impl Default for Config {
@@ -103,9 +122,16 @@ impl Default for Config {
             power_level_mode: false,
             trigger_priority_policy: TriggerPriorityPolicy::ConvPreemptImmediatelyNotAutoResumed,
             conv_pause_delay: None,
+            #[cfg(not(feature = "_mcxn"))]
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
+            #[cfg(not(feature = "_mcxn"))]
             source: AdcClockSel::FroLfDiv,
+            #[cfg(not(feature = "_mcxn"))]
             div: Div4::no_div(),
+            #[cfg(feature = "_mcxn")]
+            source: AdcClockSel::Fro12m,
+            #[cfg(feature = "_mcxn")]
+            div: Div8::no_div(),
         }
     }
 }
@@ -278,7 +304,7 @@ impl<'a, T: Instance> Command<'a, T> {
 
         let mut next_channel = channels[0].channel + 1;
         for pin in channels.iter().skip(1) {
-            if pin.channel != next_channel {
+            if pin.channel != next_channel || pin.side != channels[0].side {
                 return Err(Error::InvalidConfig);
             }
             next_channel = pin.channel + 1;
@@ -413,14 +439,7 @@ impl<'a> Adc<'a, Blocking> {
         // Because we're now in this function, we don't need this info anymore.
         let commands = unsafe { core::mem::transmute::<&[Command<'_, T>], &[Command<'_, ()>]>(commands) };
 
-        let parts = unsafe {
-            enable_and_reset::<T>(&AdcConfig {
-                power: config.power,
-                source: config.source,
-                div: config.div,
-            })
-            .map_err(Error::ClockSetup)?
-        };
+        let parts = enable_clock::<T>(&config)?;
 
         Self::new_inner(T::info(), commands, triggers, config, parts)
     }
@@ -440,14 +459,7 @@ impl<'a> Adc<'a, Async> {
         // Because we're now in this function, we don't need this info anymore.
         let commands = unsafe { core::mem::transmute::<&[Command<'_, T>], &[Command<'_, ()>]>(commands) };
 
-        let parts = unsafe {
-            enable_and_reset::<T>(&AdcConfig {
-                power: config.power,
-                source: config.source,
-                div: config.div,
-            })
-            .map_err(Error::ClockSetup)?
-        };
+        let parts = enable_clock::<T>(&config)?;
 
         let adc = Self::new_inner(T::info(), commands, triggers, config, parts)?;
 
@@ -540,14 +552,14 @@ impl<'a, M: Mode> Adc<'a, M> {
     /// - [Error::FifoEmpty] if the FIFO is empty
     /// - [Error::FifoPending] if the FIFO is empty, but the adc is active
     pub fn try_get_conversion(&mut self) -> Result<Conversion, Error> {
-        if self.info.regs().fctrl0().read().fcount() == 0 {
+        if fctrl0(self.info.regs()).read().fcount() == 0 {
             if self.info.regs().stat().read().adc_active() {
                 return Err(Error::FifoPending);
             }
             return Err(Error::FifoEmpty);
         }
 
-        let fifo = self.info.regs().resfifo0().read();
+        let fifo = resfifo0(self.info.regs()).read();
         let cmd_index = fifo.cmdsrc() as usize;
         let raw_value = fifo.d();
 
@@ -626,7 +638,14 @@ impl<'a, M: Mode> Adc<'a, M> {
 
             w.set_pudly(config.power_up_delay);
             w.set_refsel(Refsel::from_bits(config.reference_voltage_source as u8));
+            #[cfg(not(feature = "_mcxn"))]
             w.set_pwrsel(config.power_level_mode);
+            #[cfg(feature = "_mcxn")]
+            w.set_pwrsel(if config.power_level_mode {
+                pac::adc::Pwrsel::Highest
+            } else {
+                pac::adc::Pwrsel::Lowest
+            });
             w.set_tprictrl(match config.trigger_priority_policy {
                 TriggerPriorityPolicy::ConvPreemptSoftlyNotAutoResumed
                 | TriggerPriorityPolicy::ConvPreemptSoftlyAutoRestarted
@@ -668,7 +687,7 @@ impl<'a, M: Mode> Adc<'a, M> {
         }
 
         // Set fifo watermark level to 0, so any data will trigger the possible interrupt
-        adc.fctrl0().write(|w| w.set_fwmark(0));
+        fctrl0(adc).write(|w| w.set_fwmark(0));
 
         for (index, command) in commands.iter().enumerate() {
             for channel in command.channels.deref() {
@@ -681,6 +700,11 @@ impl<'a, M: Mode> Adc<'a, M> {
             cmdl.write(|w| {
                 w.set_adch(command.channels[0].channel);
                 w.set_mode(command.config.resolution);
+                #[cfg(feature = "_mcxn")]
+                w.set_ctype(match command.channels[0].side {
+                    Side::A => pac::adc::Ctype::SingleEndedASideChannel,
+                    Side::B => pac::adc::Ctype::SingleEndedBSideChannel,
+                });
             });
 
             cmdh.write(|w| {
@@ -711,6 +735,7 @@ impl<'a, M: Mode> Adc<'a, M> {
                 w.set_tpri(trigger.priority);
                 w.set_hten(trigger.enable_hardware_trigger);
                 w.set_rsync(trigger.resync);
+                #[cfg(not(feature = "_mcxn"))]
                 w.set_tsync(trigger.synchronous);
             });
         }
@@ -763,6 +788,7 @@ impl<'a, M: Mode> Adc<'a, M> {
     }
 
     /// Perform automatic gain calibration.
+    #[cfg(not(feature = "_mcxn"))]
     pub fn do_auto_calibration(&mut self) {
         self.info.regs().ctrl().modify(|w| w.set_cal_req(true));
 
@@ -782,6 +808,27 @@ impl<'a, M: Mode> Adc<'a, M> {
 
         // Wait for calibration to complete (polling status register)
         while !self.info.regs().stat().read().cal_rdy() {}
+    }
+
+    /// Perform automatic gain calibration of the A and B sides (RM
+    /// 41.5.1.2). `GCCn[GAIN_CAL]` is unsigned on MCXN.
+    #[cfg(feature = "_mcxn")]
+    pub fn do_auto_calibration(&mut self) {
+        let adc = self.info.regs();
+        adc.ctrl().modify(|w| w.set_cal_req(true));
+
+        while !(adc.gcc(0).read().rdy() && adc.gcc(1).read().rdy()) {}
+
+        for side in 0..2 {
+            let gcc = adc.gcc(side).read().gain_cal() as f32;
+            let gcr = self.get_gain_conv_result(131072.0 / (131072.0 - gcc));
+            adc.gcr(side).write(|w| w.0 = gcr);
+        }
+        for side in 0..2 {
+            adc.gcr(side).modify(|w| w.set_rdy(true));
+        }
+
+        while !adc.stat().read().cal_rdy() {}
     }
 }
 
@@ -843,10 +890,71 @@ impl Info {
     }
 }
 
-pub(crate) trait SealedInstance: Gate<MrccPeriphConfig = AdcConfig> {
+/// FIFO 0's control register.
+#[cfg(not(feature = "_mcxn"))]
+#[inline(always)]
+fn fctrl0(adc: pac::adc::Adc) -> pac::common::Reg<pac::adc::Fctrl0, pac::common::RW> {
+    adc.fctrl0()
+}
+
+/// FIFO 0's control register.
+#[cfg(feature = "_mcxn")]
+#[inline(always)]
+fn fctrl0(adc: pac::adc::Adc) -> pac::common::Reg<pac::adc::Fctrl, pac::common::RW> {
+    adc.fctrl(0)
+}
+
+/// FIFO 0's result register.
+#[cfg(not(feature = "_mcxn"))]
+#[inline(always)]
+fn resfifo0(adc: pac::adc::Adc) -> pac::common::Reg<pac::adc::Resfifo0, pac::common::R> {
+    adc.resfifo0()
+}
+
+/// FIFO 0's result register.
+#[cfg(feature = "_mcxn")]
+#[inline(always)]
+fn resfifo0(adc: pac::adc::Adc) -> pac::common::Reg<pac::adc::Resfifo, pac::common::R> {
+    adc.resfifo(0)
+}
+
+#[cfg(not(feature = "_mcxn"))]
+fn enable_clock<T: Instance>(config: &Config) -> Result<PreEnableParts, Error> {
+    // SAFETY: the caller holds the `Peri<T>` exclusively.
+    unsafe {
+        enable_and_reset::<T>(&AdcConfig {
+            power: config.power,
+            source: config.source,
+            div: config.div,
+        })
+    }
+    .map_err(Error::ClockSetup)
+}
+
+#[cfg(feature = "_mcxn")]
+fn enable_clock<T: Instance>(config: &Config) -> Result<PreEnableParts, Error> {
+    // SAFETY: the caller holds the `Peri<T>` exclusively.
+    unsafe { crate::clocks::periph_helpers::enable_adc::<T>(T::INDEX, config.source, config.div) }
+        .map_err(Error::ClockSetup)
+}
+
+#[cfg(not(feature = "_mcxn"))]
+pub(crate) trait InstanceGate: Gate<MrccPeriphConfig = AdcConfig> {}
+#[cfg(not(feature = "_mcxn"))]
+impl<T: Gate<MrccPeriphConfig = AdcConfig>> InstanceGate for T {}
+#[cfg(feature = "_mcxn")]
+pub(crate) trait InstanceGate: Gate {}
+#[cfg(feature = "_mcxn")]
+impl<T: Gate> InstanceGate for T {}
+
+pub(crate) trait SealedInstance: InstanceGate {
     fn info() -> &'static Info;
 
     const PERF_INT_INCR: fn();
+
+    /// The instance number, `n` in `ADCn`.
+    #[cfg(feature = "_mcxn")]
+    const INDEX: usize;
 }
 
 /// ADC Instance
@@ -872,6 +980,9 @@ macro_rules! impl_adc_instance {
                 }
 
                 const PERF_INT_INCR: fn() = $crate::perf_counters::[<incr_interrupt_adc $n>];
+
+                #[cfg(feature = "_mcxn")]
+                const INDEX: usize = $n;
             }
 
             impl $crate::adc::Instance for $crate::peripherals::[<ADC $n>] {
@@ -881,16 +992,33 @@ macro_rules! impl_adc_instance {
     };
 }
 
+/// The converter side of an ADC channel. MCXA has only the A side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Side {
+    /// The A-side converter (`ADCn_Am`).
+    A,
+    /// The B-side converter (`ADCn_Bm`).
+    B,
+}
+
 /// Trait implemented by any possible ADC pin
 pub trait AdcPin<T: Instance>: sealed::SealedAdcPin<T> + GpioPin + PeripheralType {
     /// The channel to be used
     fn channel(&self) -> u8;
 
+    /// The converter side the pin is routed to.
+    fn side(&self) -> Side {
+        Side::A
+    }
+
     /// Degrade the pin into an [AnyAdcPin]
     fn degrade(self) -> AnyAdcPin<T> {
         let channel = self.channel();
+        let side = self.side();
         AnyAdcPin {
             channel,
+            side,
             pin: Some(GpioPin::degrade(self)),
             _phantom: PhantomData,
         }
@@ -900,6 +1028,7 @@ pub trait AdcPin<T: Instance>: sealed::SealedAdcPin<T> + GpioPin + PeripheralTyp
 /// A type-erased ADC pin
 pub struct AnyAdcPin<T> {
     channel: u8,
+    side: Side,
     pin: Option<AnyPin>,
     _phantom: PhantomData<T>,
 }
@@ -911,10 +1040,29 @@ impl<T> AnyAdcPin<T> {
             // Set to digital GPIO with input buffer disabled and no pull-ups.
             // TODO also clear digital output value?
             pin.set_pull(crate::gpio::Pull::Disabled);
-            pin.set_slew_rate(crate::gpio::SlewRate::Fast.into());
-            pin.set_drive_strength(crate::gpio::DriveStrength::Normal.into());
+            #[cfg(not(feature = "_mcxn"))]
+            {
+                pin.set_slew_rate(crate::gpio::SlewRate::Fast.into());
+                pin.set_drive_strength(crate::gpio::DriveStrength::Normal.into());
+            }
+            #[cfg(feature = "_mcxn")]
+            {
+                pin.set_slew_rate(crate::gpio::SlewRate::Fast);
+                pin.set_drive_strength(crate::gpio::DriveStrength::Normal);
+                pin.set_enable_input_buffer(false);
+            }
             pin.set_function(Mux::Mux0);
         }
+    }
+
+    /// The channel number.
+    pub fn channel(&self) -> u8 {
+        self.channel
+    }
+
+    /// The converter side.
+    pub fn side(&self) -> Side {
+        self.side
     }
 
     #[inline]
@@ -925,15 +1073,53 @@ impl<T> AnyAdcPin<T> {
     }
 
     /// Get the internal temperature sensor pin
+    #[cfg(not(feature = "_mcxn"))]
     pub fn temperature() -> Peri<'static, Self> {
-        // Safety: The temp sensor doesn't gate or own anything, so it's fine to give out as many as the user asks
+        Self::internal(26, Side::A)
+    }
+
+    /// An internal channel, which has no pin.
+    fn internal(channel: u8, side: Side) -> Peri<'static, Self> {
+        // Safety: internal channels don't gate or own anything, so it's fine
+        // to give out as many as the user asks.
         unsafe {
             Peri::new_unchecked(Self {
-                channel: 26,
+                channel,
+                side,
                 pin: None,
                 _phantom: PhantomData,
             })
         }
+    }
+}
+
+#[cfg(feature = "_mcxn")]
+impl AnyAdcPin<crate::peripherals::ADC0> {
+    /// `VDD_BAT / 4`: ADC0 channel 29A (RM Table 358).
+    ///
+    /// The divider has a high source impedance. On the FRDM-MCXN947,
+    /// sequences converting it back to back read up to 2% low until they
+    /// settle; sequences 10 ms apart repeat within 0.1%.
+    pub fn vbat_div4() -> Peri<'static, Self> {
+        Self::internal(29, Side::A)
+    }
+
+    /// `VDD_CORE / 4`: ADC0 channel 25A (RM Table 358).
+    pub fn vdd_core_div4() -> Peri<'static, Self> {
+        Self::internal(25, Side::A)
+    }
+}
+
+#[cfg(feature = "_mcxn")]
+impl AnyAdcPin<crate::peripherals::ADC1> {
+    /// `VDD_SYS / 4`: ADC1 channel 25A (RM Table 358).
+    pub fn vdd_sys_div4() -> Peri<'static, Self> {
+        Self::internal(25, Side::A)
+    }
+
+    /// `VDD_DCDC / 4`: ADC1 channel 29A (RM Table 358).
+    pub fn vdd_dcdc_div4() -> Peri<'static, Self> {
+        Self::internal(29, Side::A)
     }
 }
 
@@ -963,12 +1149,20 @@ impl Mode for Async {}
 #[macro_export]
 macro_rules! impl_adc_pin {
     ($pin:ident, $peri:ident, $channel:literal) => {
+        $crate::impl_adc_pin!($pin, $peri, $channel, A);
+    };
+    ($pin:ident, $peri:ident, $channel:literal, $side:ident) => {
         impl $crate::adc::sealed::SealedAdcPin<$crate::peripherals::$peri> for $crate::peripherals::$pin {}
 
         impl $crate::adc::AdcPin<$crate::peripherals::$peri> for $crate::peripherals::$pin {
             #[inline]
             fn channel(&self) -> u8 {
                 $channel
+            }
+
+            #[inline]
+            fn side(&self) -> $crate::adc::Side {
+                $crate::adc::Side::$side
             }
         }
     };

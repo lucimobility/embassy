@@ -551,6 +551,109 @@ pub mod periph_helpers {
         }
     }
 
+    /// `ADCn` functional clock source (`ADCnCLKSEL`).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[non_exhaustive]
+    pub enum AdcClockSel {
+        /// FRO 12 MHz.
+        Fro12m,
+        /// `fro_hf`: FIRC's 48 MHz output. Requires FIRC to run at 48 MHz,
+        /// as it does in the [`MainClock::Pll0At150m`](super::config::MainClock::Pll0At150m)
+        /// profile or with [`ClocksConfig::fro_hf_div`](super::config::ClocksConfig::fro_hf_div)
+        /// set.
+        FroHf,
+    }
+
+    impl AdcClockSel {
+        const fn sel_bits(self) -> u32 {
+            match self {
+                Self::FroHf => 2,
+                Self::Fro12m => 3,
+            }
+        }
+
+        fn freq(self) -> Result<u32, ClockError> {
+            match self {
+                Self::Fro12m => Ok(12_000_000),
+                Self::FroHf => super::with_clocks(|c| c.pll0_clk.is_some() || c.fro_hf_div.is_some())
+                    .filter(|&running| running)
+                    .map(|_| super::pll::FIRC_48M_HZ)
+                    .ok_or(ClockError::SourceDisabled),
+            }
+        }
+    }
+
+    /// Enable VREF's low-power bandgap and its buffer, which supplies the
+    /// bias current the ADCs need (RM 41.1.4; NXP's LPADC examples do the
+    /// same with `kVREF_ModeBandgapOnly`). VREF is enabled in active mode
+    /// through `SPC ACTIVE_CFG1[SOC_CNTRL]` bit 0 and left running, since
+    /// other analog blocks share it.
+    pub(crate) fn enable_vref_bias() -> Result<(), ClockError> {
+        let spc = pac::SPC0;
+        spc.active_cfg1().modify(|w| w.0 |= 1);
+        let vref = pac::VREF0;
+        // Enabling fails while VREF is held in reset, as it is at power-up;
+        // then release it.
+        if <crate::peripherals::VREF0 as Gate>::enable().is_err() {
+            // SAFETY: only the VREF bias, which this function owns, uses VREF0.
+            unsafe { <crate::peripherals::VREF0 as Gate>::initialize()? };
+        }
+        if vref.csr().read().lpbgen() && vref.csr().read().lpbg_buf_en() {
+            return Ok(());
+        }
+        vref.csr().modify(|w| w.set_lpbgen(true));
+        // The bandgap needs 20 us before its buffer is enabled.
+        let cpu_hz = super::with_clocks(|c| c.cpu_system_clk.frequency).unwrap_or(150_000_000);
+        cortex_m::asm::delay(cpu_hz / 50_000);
+        vref.csr().modify(|w| w.set_lpbg_buf_en(true));
+        Ok(())
+    }
+
+    /// Select and divide `ADCn`'s functional clock, then reset and enable
+    /// the ADC. The source and divider are programmed while the ADC's bus
+    /// clock is gated.
+    ///
+    /// # Safety
+    ///
+    /// No other driver may be using `ADCn`.
+    pub(crate) unsafe fn enable_adc<G: Gate>(
+        index: usize,
+        source: AdcClockSel,
+        div: Div8,
+    ) -> Result<PreEnableParts, ClockError> {
+        let source_hz = source.freq()?;
+        let syscon = pac::SYSCON0;
+        let (clksel, clkdiv) = match index {
+            0 => (syscon.adc0clksel().as_ptr() as *mut u32, syscon.adc0clkdiv()),
+            _ => (syscon.adc1clksel().as_ptr() as *mut u32, syscon.adc1clkdiv()),
+        };
+
+        enable_vref_bias()?;
+        unsafe { G::disable()? };
+        // SAFETY: `ADCnCLKSEL` is a SYSCON register whose SEL field occupies
+        // bits 2:0; the two instances' fields have different PAC types.
+        unsafe { clksel.write_volatile(source.sel_bits()) };
+        clkdiv.write(|w| {
+            w.set_div(div.into_bits());
+            w.set_halt(true);
+            w.set_reset(true);
+        });
+        clkdiv.write(|w| w.set_div(div.into_bits()));
+        wait(ClockPhase::PeripheralGate, || !clkdiv.read().unstab())?;
+        // SAFETY: as above.
+        let sel = unsafe { clksel.read_volatile() } & 0x7;
+        if sel != source.sel_bits() || clkdiv.read().div() != div.into_bits() {
+            return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+        }
+        unsafe { G::initialize()? };
+
+        Ok(PreEnableParts {
+            freq: source_hz / div.into_divisor(),
+            wake_guard: None,
+        })
+    }
+
     /// Number of `LP_FLEXCOMMn` slots tracked for ownership.
     const FLEXCOMM_COUNT: usize = 10;
 

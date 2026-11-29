@@ -35,7 +35,7 @@ pub mod rom;
 pub mod rom;
 pub mod trace;
 
-#[cfg(mcxa_adc)]
+#[cfg(any(mcxa_adc, mcx_n_adc))]
 pub mod adc;
 #[cfg(mcxa_aoi)]
 pub mod aoi;

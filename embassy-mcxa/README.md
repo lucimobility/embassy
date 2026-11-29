@@ -86,6 +86,16 @@ awaits the ELS command-done interrupt (bind `ELS` to `els::InterruptHandler`)
 and also has the `blocking_` methods; `Els::new_blocking` has only those. The
 MCXN23x PAC has no ELS interrupt, so there ELS is blocking only.
 
+ADC0 and ADC1 use the MCXA LPADC driver, with commands, triggers,
+compare, and blocking and async conversion. MCXN channels have an A side and a
+B side; each pin's channel converts on the side its pad reaches (a pad on both
+sides gets its A-side channel), and `AnyAdcPin` provides the internal VBAT/4,
+VDD_CORE/4, VDD_SYS/4 and VDD_DCDC/4 channels. Gain calibration covers both
+sides, and results go to FIFO 0. The functional clock is FRO12M or FRO_HF
+through the 8-bit `ADCnCLKDIV`. The driver enables VREF's low-power bandgap,
+which supplies the ADC bias current. The temperature sensor is not supported on
+MCXN yet.
+
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
 other chip selections. Use the ordinary

@@ -95,6 +95,7 @@ fn main() {
     if is_mcxn() {
         generated.push(generate_mcxn_pcr_dispatch());
         generated.push(generate_mcxn_gpio_clock_enable());
+        generated.push(generate_mcxn_adc_pin_impls());
     }
     generated.extend([generate_dma_requests_enum(), generate_dma_impls()]);
     if !is_mcxn() {
@@ -238,6 +239,8 @@ fn generate_cc_gates() -> TokenStream {
                 || is_numbered(peripheral.name, "LPUART")
                 || is_numbered(peripheral.name, "LPI2C")
                 || is_numbered(peripheral.name, "LPSPI")
+                || is_numbered(peripheral.name, "ADC")
+                || is_numbered(peripheral.name, "VREF")
                 || is_numbered(peripheral.name, "DMA")
                 || peripheral.name == "OSTIMER0")
         {
@@ -315,7 +318,7 @@ fn generate_instance_calls() -> TokenStream {
         "adc", "cmp", "crc", "dac", "gpio", "trng", "wwdt", "ctimer", "lpi2c", "i3c", "lpuart", "lpspi", "flexspi",
         "can",
     ];
-    const MCXN_REQUIRES_INSTANCE: &[&str] = &["gpio", "lpuart", "lpi2c", "lpspi"];
+    const MCXN_REQUIRES_INSTANCE: &[&str] = &["adc", "gpio", "lpuart", "lpi2c", "lpspi"];
     let requires_instance = if is_mcxn() {
         MCXN_REQUIRES_INSTANCE
     } else {
@@ -478,6 +481,49 @@ fn generate_adc_pin_impls() -> TokenStream {
                 generated.extend(quote! {
                     #feature_gate
                     crate::impl_adc_pin!(#pin_name, #adc_name, #channel);
+                });
+            }
+        }
+    }
+
+    generated
+}
+
+/// MCXN ADC inputs are analog direct signals named by side and channel, such
+/// as `A6` or `B5`. Only GPIO pads (`Pn_m`) get pin impls: the dedicated
+/// analog pads (`ANA_n`) and reference inputs have no pin token. A pad that
+/// reaches both sides of one ADC gets its A-side channel.
+fn generate_mcxn_adc_pin_impls() -> TokenStream {
+    let mut generated = TokenStream::new();
+
+    for adc in METADATA.peripherals.iter().filter(|p| is_numbered(p.name, "ADC")) {
+        let adc_name = format_ident!("{}", adc.name);
+        let mut signals: Vec<_> = adc.direct_signals().collect();
+        // A-side signals first, so they win for pads on both sides.
+        signals.sort_by_key(|s| !s.name.starts_with('A'));
+        let mut seen = std::collections::BTreeSet::new();
+        for signal in signals {
+            let (side, channel) = match (prefix_num(signal.name, "A"), prefix_num(signal.name, "B")) {
+                (Some(channel), _) => ("A", channel),
+                (_, Some(channel)) => ("B", channel),
+                _ => continue,
+            };
+            let side = format_ident!("{}", side);
+            let channel = proc_macro2::Literal::u8_unsuffixed(channel.try_into().unwrap());
+            for pin in signal.pins {
+                let is_gpio_pad = pin
+                    .pin
+                    .strip_prefix('P')
+                    .and_then(|rest| rest.split_once('_'))
+                    .is_some_and(|(port, pad)| port.parse::<u8>().is_ok() && pad.parse::<u8>().is_ok());
+                if !is_gpio_pad || !METADATA.pins.iter().any(|p| p.name == pin.pin) || !seen.insert(pin.pin) {
+                    continue;
+                }
+                let pin_name = format_ident!("{}", pin.pin);
+                let feature_gate = pin_feature_gate(pin.pin);
+                generated.extend(quote! {
+                    #feature_gate
+                    crate::impl_adc_pin!(#pin_name, #adc_name, #channel, #side);
                 });
             }
         }
