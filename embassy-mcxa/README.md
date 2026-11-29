@@ -61,6 +61,14 @@ functional clock as the first, or it fails with
 lpuart::BufferedInterruptHandler<LPUART2>,
 i2c::controller::InterruptHandler<LPI2C2>`). The shared UART has no RTS/CTS.
 
+`rom` binds the boot ROM API tree at `0x1303_FC00`, which the N24x, N52x, N53x,
+N54x and N94x share (the N23x and N55x have other ROMs, and no `rom` module).
+It provides internal flash erase, program, verify and read, with an
+`embedded-storage` `NorFlash` implementation; the device UUID and CMPA/CFPA
+reads; eFuse read and program; and the IAP memory interface, including its
+dual-image update option. A flash program must start on a 128-byte page
+boundary, so `NorFlash` writes whole pages.
+
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
 other chip selections. Use the ordinary

@@ -23,6 +23,16 @@ mod mcxa5xx_exclusive {
 
 #[cfg(any(feature = "_mcxa2xx", feature = "_mcxa5xx"))]
 pub mod rom;
+/// MCXN boot ROM services, on the parts that share the MCXN947 ROM API tree.
+/// The MCXN23x and MCXN55x have other ROMs.
+#[cfg(all(
+    feature = "_mcxn",
+    not(feature = "_mcxn23x"),
+    not(feature = "mcxn556"),
+    not(feature = "mcxn557")
+))]
+#[path = "rom/mcxn/mod.rs"]
+pub mod rom;
 pub mod trace;
 
 #[cfg(mcxa_adc)]
