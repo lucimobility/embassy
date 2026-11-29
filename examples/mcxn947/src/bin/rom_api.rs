@@ -326,11 +326,6 @@ async fn main(_spawner: Spawner) {
             let mut got = [0u8; 16];
             read_flash(sector, &mut got);
             check(got == [0xff; 16], "sector reads erased", &mut pass, &mut fail);
-
-            // Without a remap configured in the CMPA the offset is 0, so
-            // this only checks that the ROM accepts the option.
-            let r = iap.enable_dual_image_update();
-            defmt::info!("dual-image update option: {}", r);
         }
     }
 

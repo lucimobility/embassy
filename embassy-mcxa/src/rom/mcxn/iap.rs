@@ -5,10 +5,10 @@
 //! 512-byte units: a write that does not end on a 512-byte boundary leaves
 //! its tail buffered until [`Iap::flush`].
 //!
-//! With the dual-image update option ([`Iap::enable_dual_image_update`]) and
-//! a flash remap configured in the CMPA (RM 15.3.1.1.2), the ROM adds the
-//! remap offset to erase and write addresses, so an update written to the
-//! running image's addresses lands in the inactive image.
+//! The ROM on these parts refuses the dual-image update option (`'R'`, RM
+//! 13.2.6.10 example 3) with `InvalidArgument`, so it is not exposed. With
+//! dual image boot active, the flash remap already applies to IAP and flash
+//! driver addresses; see [`super::image`].
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -41,14 +41,14 @@ pub(super) struct IapVtable {
     mem_fill: unsafe extern "C" fn(Ctx, start: u32, len: u32, pattern: u32, memory_id: u32) -> Status,
     mem_flush: unsafe extern "C" fn(Ctx) -> Status,
     mem_erase: unsafe extern "C" fn(Ctx, start: u32, len: u32, memory_id: u32) -> Status,
-    mem_config: unsafe extern "C" fn(Ctx, config: *const u32, memory_id: u32) -> Status,
+    _mem_config: unsafe extern "C" fn(Ctx, config: *const u32, memory_id: u32) -> Status,
     _mem_erase_all: usize,
     _sbloader_init: usize,
     _sbloader_pump: usize,
     _sbloader_finalize: usize,
 }
 
-const _: () = assert!(core::mem::offset_of!(IapVtable, mem_config) == 0x24);
+const _: () = assert!(core::mem::offset_of!(IapVtable, _mem_config) == 0x24);
 
 /// A memory the IAP interface addresses (RM Table 163).
 #[repr(u32)]
@@ -60,9 +60,6 @@ pub enum MemoryId {
     /// FlexSPI NOR flash.
     FlexspiNor = 0x9,
 }
-
-/// `dual_image_update_option_t` with its tag, `'R'`, in bits 31:24.
-const DUAL_IMAGE_UPDATE_OPTION: u32 = (b'R' as u32) << 24;
 
 /// The ROM IAP memory interface. See [`super::RomApi::iap`].
 pub struct Iap<'d> {
@@ -143,14 +140,6 @@ impl<'d> Iap<'d> {
         let result = unsafe { (self.vtable.mem_flush)(self.ctx) }.ok();
         super::flash::clear_caches();
         result
-    }
-
-    /// Enable the dual-image update option on internal flash (RM 13.2.6.10,
-    /// example 3): later erases and writes have the flash remap offset added,
-    /// so they reach the image that is not running.
-    pub fn enable_dual_image_update(&mut self) -> Result<(), RomError> {
-        let option = DUAL_IMAGE_UPDATE_OPTION;
-        unsafe { (self.vtable.mem_config)(self.ctx, &raw const option, MemoryId::Internal as u32) }.ok()
     }
 }
 

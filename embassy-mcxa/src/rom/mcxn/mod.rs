@@ -5,10 +5,13 @@
 //! three services:
 //!
 //! - [`Flash`]: erase, program, verify and read the internal program flash,
-//!   and read the device UUID and the CMPA/CFPA customer data.
+//!   read the device UUID and the CMPA/CFPA customer data, and write the
+//!   CMPA.
 //! - [`Efuse`]: read and program eFuse words.
-//! - [`Iap`]: the in-application programming memory interface, including the
-//!   dual-image update option that redirects writes to the inactive image.
+//! - [`Iap`]: the in-application programming memory interface.
+//!
+//! [`image`] builds internal-flash dual image boot on [`Flash`], and
+//! [`RomApi::boot_image`] restarts into a chosen image.
 //!
 //! ROM calls are synchronous and are callable from Secure state only
 //! (RM 13.2). Erase, program and eFuse operations change persistent contents;
@@ -22,6 +25,7 @@
 mod efuse;
 mod flash;
 mod iap;
+pub mod image;
 
 pub use efuse::*;
 pub use flash::*;
@@ -60,7 +64,7 @@ pub fn get() -> &'static RomApi {
 /// The root of the ROM API tree (RM Figure 54).
 #[repr(C)]
 pub struct RomApi {
-    _run_bootloader: usize,
+    run_bootloader: unsafe extern "C" fn(arg: *mut u32),
     version: StandardVersion,
     copyright: *const core::ffi::c_char,
     _reserved0: u32,
@@ -104,6 +108,23 @@ impl RomApi {
         Efuse::new(unsafe { &*self.efuse })
     }
 
+    /// Restart through the boot ROM from internal flash, booting dual image
+    /// `index` (`runBootloader`, RM 13.2.5): [`DualImage::Newer`], the image
+    /// with the higher version, or [`DualImage::Older`]. The ROM still
+    /// checks the image, as at reset. Interrupts are disabled first; this
+    /// does not return.
+    pub fn boot_image(&self, index: DualImage) -> ! {
+        // Tag 0xEB, master boot mode (0) from internal flash (0).
+        let mut arg = 0xEB00_0000 | (index as u32) << 8;
+        cortex_m::interrupt::disable();
+        // SAFETY: the tree's runBootloader entry takes a pointer to the
+        // option word and restarts the boot flow.
+        unsafe { (self.run_bootloader)(&raw mut arg) };
+        loop {
+            cortex_m::asm::wfi();
+        }
+    }
+
     /// Initialize the IAP memory interface (`iap_api_init`).
     ///
     /// `buffer` holds the ROM's 688-byte context followed by the working
@@ -117,6 +138,18 @@ impl RomApi {
         // SAFETY: the tree's IAP pointer refers to the ROM's static table.
         Iap::new(unsafe { &*self.iap }, buffer)
     }
+}
+
+/// A dual image boot image, by the ROM's index (RM 15.3.1.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[repr(u8)]
+pub enum DualImage {
+    /// Image 0: the image with the higher version, or the one at address 0
+    /// if the versions are equal.
+    Newer = 0,
+    /// Image 1: the other image.
+    Older = 1,
 }
 
 /// A ROM API error, decoded from its `status_t` (RM Tables 158 and 172,
