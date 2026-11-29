@@ -103,6 +103,8 @@ pub mod sgi;
 pub mod spi;
 #[cfg(mcxa_trng)]
 pub mod trng;
+#[cfg(feature = "_mcxn")]
+pub mod els;
 #[cfg(mcxa_wwdt)]
 pub mod wwdt;
 

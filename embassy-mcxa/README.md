@@ -69,6 +69,14 @@ reads; eFuse read and program; and the IAP memory interface, including its
 dual-image update option. A flash program must start on a 128-byte page
 boundary, so `NorFlash` writes whole pages.
 
+`els` drives the EdgeLock Secure Subsystem: random numbers from its
+TRNG-seeded DRBG (also as a `rand_core` `TryCryptoRng`), CKDF key derivation
+from a keystore key, such as the device-unique key, into another keystore
+slot, and AES-GCM under a keystore key or a key in memory. `Els::new_async`
+awaits the ELS command-done interrupt (bind `ELS` to `els::InterruptHandler`)
+and also has the `blocking_` methods; `Els::new_blocking` has only those. The
+MCXN23x PAC has no ELS interrupt, so there ELS is blocking only.
+
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
 other chip selections. Use the ordinary
