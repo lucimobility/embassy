@@ -1,6 +1,6 @@
 //! Reset reason
 //!
-//! MCXA families keep the most recent reset reason in the SRS
+//! MCXA and MCXN families keep the most recent reset reason in the SRS
 //! register of the CMC block. This lets users understand why the MCU
 //! has reset and take appropriate corrective actions if required.
 //!
@@ -15,7 +15,10 @@ static RESET_REASON: AtomicU32 = AtomicU32::new(0);
 /// Reads the most recent reset reason from the Core Mode Controller
 /// (CMC).
 pub fn reset_reason() -> ResetReasonRaw {
+    #[cfg(not(feature = "_mcxn"))]
     let regs = crate::pac::CMC;
+    #[cfg(feature = "_mcxn")]
+    let regs = crate::pac::CMC0;
 
     let reason = critical_section::with(|_| {
         let mut r = RESET_REASON.load(Ordering::Relaxed);
@@ -71,7 +74,7 @@ impl ResetReasonRaw {
         (1 << 13, ResetReason::Wwdt0),
         (1 << 14, ResetReason::Software),
         (1 << 15, ResetReason::Lockup),
-        #[cfg(feature = "_mcxa5xx")]
+        #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
         (1 << 25, ResetReason::Wwdt1),
         (1 << 26, ResetReason::Cdog0),
         (1 << 27, ResetReason::Cdog1),
@@ -158,7 +161,7 @@ impl ResetReasonRaw {
 
     /// Watchdog 1
     #[inline]
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     pub fn is_watchdog1(&self) -> bool {
         (self.0 & (1 << 25)) != 0
     }
@@ -235,7 +238,7 @@ pub enum ResetReason {
     Wwdt0,
 
     /// Windowed Watchdog 1 reset.
-    #[cfg(feature = "_mcxa5xx")]
+    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
     Wwdt1,
 
     /// Security Violation reset.

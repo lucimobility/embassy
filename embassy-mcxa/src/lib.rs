@@ -89,7 +89,7 @@ pub mod mbc;
 #[cfg(all(any(mcxa_ostimer, mcx_n_ostimer), time_driver_ostimer))]
 pub mod ostimer;
 pub mod perf_counters;
-#[cfg(mcxa_cmc)]
+#[cfg(any(mcxa_cmc, mcx_n_cmc))]
 pub mod reset_reason;
 #[cfg(any(mcxa_rtc5xx, mcx_n_rtc))]
 #[path = "rtc/mcxa5xx.rs"]
@@ -107,7 +107,7 @@ pub mod trng;
 pub mod els;
 #[cfg(mcx_n_opamp)]
 pub mod opamp;
-#[cfg(mcxa_wwdt)]
+#[cfg(any(mcxa_wwdt, mcx_n_wwdt))]
 pub mod wwdt;
 
 #[cfg(feature = "_mcxn")]

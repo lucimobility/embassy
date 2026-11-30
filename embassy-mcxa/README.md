@@ -128,7 +128,10 @@ same settings is adopted, an unlocked one with other settings is restarted, and
 `Clocks::osc32k_status` reports a locked mismatch.
 
 The RTC uses the MCXA5xx IRTC driver, from FRO16K or OSC32K, and can drive its
-32 kHz or 1 Hz output on `RTC_CLKOUT` (P5_3) with `Rtc::new_with_clkout`.
+32 kHz or 1 Hz output on `RTC_CLKOUT` (P5_3) with `Rtc::new_with_clkout`. WWDT0
+and WWDT1 use the MCXA watchdog driver, from `clk_1m` (WWDT1 also from FRO16K
+or `fro_hf_div`) through a 1 to 64 divider; they stop while a debugger halts
+the core. `reset_reason` reads the CMC reset status.
 
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for

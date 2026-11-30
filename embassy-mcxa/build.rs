@@ -244,6 +244,7 @@ fn generate_cc_gates() -> TokenStream {
                 || is_numbered(peripheral.name, "CTIMER")
                 || is_numbered(peripheral.name, "CMP")
                 || is_numbered(peripheral.name, "RTC")
+                || is_numbered(peripheral.name, "WWDT")
                 || is_numbered(peripheral.name, "DMA")
                 || peripheral.name == "OSTIMER0")
         {
@@ -271,7 +272,13 @@ fn generate_cc_gates() -> TokenStream {
         if is_mcxn() {
             let group = prefix_num(gate.enable, "ahbclkctrl").expect("MCXN AHB clock register");
             let group = proc_macro2::Literal::usize_unsuffixed(group as usize);
-            let reset = reset.expect("Supported MCXN peripherals require a reset gate");
+            // The WWDTs have a clock gate but no reset control.
+            let Some(reset) = reset else {
+                generated.extend(quote! {
+                    crate::impl_mcxn_gate!(@noreset #peripheral_name, #enable, #bit, #group);
+                });
+                continue;
+            };
             let reset_bit = format_ident!("{}", gate.reset_bit());
             generated.extend(quote! {
                 crate::impl_mcxn_gate!(#peripheral_name, #enable, #reset, #bit, #reset_bit, #group);
@@ -321,7 +328,9 @@ fn generate_instance_calls() -> TokenStream {
         "adc", "cmp", "crc", "dac", "gpio", "trng", "wwdt", "ctimer", "lpi2c", "i3c", "lpuart", "lpspi", "flexspi",
         "can",
     ];
-    const MCXN_REQUIRES_INSTANCE: &[&str] = &["adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp", "ctimer", "cmp"];
+    const MCXN_REQUIRES_INSTANCE: &[&str] = &[
+        "adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp", "ctimer", "cmp", "wwdt",
+    ];
     let requires_instance = if is_mcxn() {
         MCXN_REQUIRES_INSTANCE
     } else {

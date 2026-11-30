@@ -570,6 +570,44 @@ pub(crate) unsafe fn disable<G: Gate>() {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_mcxn_gate {
+    (@noreset $name:ident, $clk_reg:ident, $clk_bit:ident, $group:expr) => {
+        impl $crate::clocks::Gate for $crate::peripherals::$name {
+            fn enable() -> Result<(), $crate::clocks::ClockError> {
+                ::pastey::paste! {
+                    let syscon = $crate::pac::SYSCON0;
+                    let clock = syscon.$clk_reg();
+                    let mut mask = clock.read();
+                    mask.0 = 0;
+                    mask.[<set_ $clk_bit>](true);
+                    syscon.ahbclkctrlset($group).write(|w| w.set_data(mask.0));
+                    $crate::clocks::wait($crate::clocks::ClockPhase::PeripheralGate,
+                        || clock.read().$clk_bit())?;
+                    cortex_m::asm::dsb();
+                    cortex_m::asm::isb();
+                    Ok(())
+                }
+            }
+
+            unsafe fn disable() -> Result<(), $crate::clocks::ClockError> {
+                ::pastey::paste! {
+                    let syscon = $crate::pac::SYSCON0;
+                    let clock = syscon.$clk_reg();
+                    let mut mask = clock.read();
+                    mask.0 = 0;
+                    mask.[<set_ $clk_bit>](true);
+                    syscon.ahbclkctrlclr($group).write(|w| w.set_data(mask.0));
+                    $crate::clocks::wait($crate::clocks::ClockPhase::PeripheralGate,
+                        || !clock.read().$clk_bit())
+                }
+            }
+
+            /// This peripheral has no reset control: cycle its clock only.
+            unsafe fn initialize() -> Result<(), $crate::clocks::ClockError> {
+                unsafe { <Self as $crate::clocks::Gate>::disable()? };
+                <Self as $crate::clocks::Gate>::enable()
+            }
+        }
+    };
     ($name:ident, $clk_reg:ident, $rst_reg:ident, $clk_bit:ident, $rst_bit:ident, $group:expr) => {
         impl $crate::clocks::Gate for $crate::peripherals::$name {
             fn enable() -> Result<(), $crate::clocks::ClockError> {
@@ -913,6 +951,91 @@ pub mod periph_helpers {
         }
         unsafe { G::initialize()? };
 
+        Ok(PreEnableParts {
+            freq: source_hz / div.into_divisor(),
+            wake_guard: None,
+        })
+    }
+
+    /// `WWDTn` functional clock source. WWDT0 takes `clk_1m` only; WWDT1
+    /// selects among all three (`WDT1CLKSEL`, RM 33.3.19).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[non_exhaustive]
+    pub enum WwdtClockSel {
+        /// The 1 MHz FRO12 output.
+        Clk1M,
+        /// FRO16K through `clk_16k[2]` (WWDT1 only).
+        Clk16K,
+        /// `fro_hf_div` (WWDT1 only).
+        FroHfDiv,
+    }
+
+    /// Select and divide `WWDTn`'s functional clock and enable the timer's
+    /// register clock. `div` divides by 1 to 64 (`WDTnCLKDIV[DIV]` is six
+    /// bits). Returns the divided frequency.
+    ///
+    /// # Safety
+    ///
+    /// No other driver may be using `WWDTn`, and its `MOD[LOCK]` must not be
+    /// set (it freezes the divider and select until reset).
+    pub(crate) unsafe fn enable_wwdt<G: Gate>(
+        index: usize,
+        source: WwdtClockSel,
+        div: Div8,
+    ) -> Result<PreEnableParts, ClockError> {
+        if div.into_bits() > 63 {
+            return Err(ClockError::InvalidConfig);
+        }
+        let source_hz = match (index, source) {
+            (_, WwdtClockSel::Clk1M) => {
+                // CLOCK_CTRL[FRO1MHZ_CLK_ENA] gates clk_1m into the clock-gen
+                // muxes and dividers, WDTnCLKDIV among them.
+                pac::SYSCON0.clock_ctrl().modify(|w| w.set_fro1mhz_clk_ena(true));
+                super::with_clocks(|c| c.clk_1m.frequency).ok_or(ClockError::SourceDisabled)?
+            }
+            (1, WwdtClockSel::Clk16K) => {
+                let vbat = pac::VBAT0;
+                if !vbat.froctla().read().fro_en() {
+                    return Err(ClockError::SourceDisabled);
+                }
+                vbat.froclke().modify(|w| w.set_clke(w.clke() | (1 << 2)));
+                16_384
+            }
+            (1, WwdtClockSel::FroHfDiv) => super::with_clocks(|c| c.fro_hf_div.map(|c| c.frequency))
+                .flatten()
+                .ok_or(ClockError::SourceDisabled)?,
+            _ => return Err(ClockError::InvalidConfig),
+        };
+        // SAFETY: the caller owns `WWDTn`; it has no reset, so this only
+        // cycles its register clock.
+        unsafe { G::initialize()? };
+        let syscon = pac::SYSCON0;
+        let clkdiv = if index == 0 {
+            syscon.wdt0clkdiv()
+        } else {
+            syscon.wdt1clkdiv()
+        };
+        if index == 1 {
+            // WDT1CLKSEL: 0 = clk_16k[2], 1 = fro_hf_div, 2 = clk_1m.
+            let sel = match source {
+                WwdtClockSel::Clk16K => 0,
+                WwdtClockSel::FroHfDiv => 1,
+                WwdtClockSel::Clk1M => 2,
+            };
+            syscon.wdt1clksel().write(|w| w.0 = sel);
+        }
+        // As NXP's CLOCK_SetClkDiv: load the divider halted, then release it.
+        // WDTnCLKDIV[UNSTAB] does not settle before the watchdog runs, so it
+        // is not polled; the WWDT's counter shows whether the clock arrives.
+        clkdiv.write(|w| {
+            w.set_div(div.into_bits());
+            w.set_halt(true);
+        });
+        clkdiv.write(|w| w.set_div(div.into_bits()));
+        if clkdiv.read().div() != div.into_bits() {
+            return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+        }
         Ok(PreEnableParts {
             freq: source_hz / div.into_divisor(),
             wake_guard: None,

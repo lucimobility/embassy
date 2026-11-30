@@ -1,4 +1,4 @@
-//! Windowed Watchdog Timer (WWDT) driver for MCXA microcontrollers.
+//! Windowed Watchdog Timer (WWDT) driver for MCXA and MCXN microcontrollers.
 //!
 //! The WWDT is a hardware timer that can reset the system or generate an interrupt if the software fails to
 //! periodically "feed" the watchdog within a specified time window. This helps detect
@@ -8,6 +8,10 @@
 //! instead has a source mux and can additionally be driven from `clk_16k` or `fro_hf_div`; see
 //! [`ClockConfig`]. Both instances have a `CLKDIV` pre-divider, and both then divide by a further
 //! fixed factor of 4 inside the peripheral.
+//!
+//! On MCXN the WWDT1 mux and both dividers are in SYSCON (`WDT1CLKSEL`,
+//! `WDTnCLKDIV`, up to divide-by-64), and the source enum is
+//! [`WwdtClockSel`](crate::clocks::periph_helpers::WwdtClockSel).
 
 #[cfg(feature = "embedded-mcu-hal")]
 use core::convert::Infallible;
@@ -16,8 +20,14 @@ use core::marker::PhantomData;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_time::Duration;
 
-use crate::clocks::periph_helpers::{Div4, WwdtClockSel, WwdtConfig, WwdtInstance};
+#[cfg(not(feature = "_mcxn"))]
+use crate::clocks::periph_helpers::{Div4, PreEnableParts, WwdtClockSel, WwdtConfig, WwdtInstance};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::periph_helpers::{Div8, PreEnableParts, WwdtClockSel};
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::{ClockError, Gate, PoweredClock, WakeGuard, enable_and_reset};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::{ClockError, Gate, WakeGuard};
 use crate::interrupt::typelevel;
 use crate::interrupt::typelevel::{Handler, Interrupt};
 use crate::pac;
@@ -41,6 +51,7 @@ pub enum Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockConfig {
     /// Powered clock configuration
+    #[cfg(not(feature = "_mcxn"))]
     pub power: PoweredClock,
     /// WWDT clock source
     ///
@@ -49,17 +60,25 @@ pub struct ClockConfig {
     /// [`Error::ClockSetup`].
     pub source: WwdtClockSel,
     /// WWDT pre-divider
+    #[cfg(not(feature = "_mcxn"))]
     pub div: Div4,
+    /// WWDT pre-divider (`WDTnCLKDIV`), 1 to 64.
+    #[cfg(feature = "_mcxn")]
+    pub div: Div8,
 }
 
 impl Default for ClockConfig {
     fn default() -> Self {
         Self {
+            #[cfg(not(feature = "_mcxn"))]
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
             // `clk_1m` is WWDT0's only source, and is the frequency the driver
             // assumed for both instances before the source became selectable.
             source: WwdtClockSel::Clk1M,
+            #[cfg(not(feature = "_mcxn"))]
             div: const { Div4::no_div() },
+            #[cfg(feature = "_mcxn")]
+            div: const { Div8::no_div() },
         }
     }
 }
@@ -106,17 +125,7 @@ impl<'d> Watchdog<'d> {
         _irq: impl crate::interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         config: Config,
     ) -> Result<Self, Error> {
-        let ClockConfig { power, source, div } = config.clock;
-
-        // Enable clocks
-        let conf = WwdtConfig {
-            power,
-            source,
-            div,
-            instance: T::CLOCK_INSTANCE,
-        };
-
-        let parts = unsafe { enable_and_reset::<T>(&conf).map_err(Error::ClockSetup)? };
+        let parts = enable_clock::<T>(&config.clock)?;
 
         let watchdog = Self {
             info: T::info(),
@@ -261,9 +270,41 @@ impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
     }
 }
 
-pub(crate) trait SealedInstance: Gate<MrccPeriphConfig = WwdtConfig> {
+#[cfg(not(feature = "_mcxn"))]
+fn enable_clock<T: Instance>(clock: &ClockConfig) -> Result<PreEnableParts, Error> {
+    let conf = WwdtConfig {
+        power: clock.power,
+        source: clock.source,
+        div: clock.div,
+        instance: T::CLOCK_INSTANCE,
+    };
+    // SAFETY: the caller holds the `Peri<T>` exclusively.
+    unsafe { enable_and_reset::<T>(&conf) }.map_err(Error::ClockSetup)
+}
+
+#[cfg(feature = "_mcxn")]
+fn enable_clock<T: Instance>(clock: &ClockConfig) -> Result<PreEnableParts, Error> {
+    // SAFETY: the caller holds the `Peri<T>` exclusively.
+    unsafe { crate::clocks::periph_helpers::enable_wwdt::<T>(T::INDEX, clock.source, clock.div) }
+        .map_err(Error::ClockSetup)
+}
+
+#[cfg(not(feature = "_mcxn"))]
+pub(crate) trait InstanceGate: Gate<MrccPeriphConfig = WwdtConfig> {}
+#[cfg(not(feature = "_mcxn"))]
+impl<T: Gate<MrccPeriphConfig = WwdtConfig>> InstanceGate for T {}
+#[cfg(feature = "_mcxn")]
+pub(crate) trait InstanceGate: Gate {}
+#[cfg(feature = "_mcxn")]
+impl<T: Gate> InstanceGate for T {}
+
+pub(crate) trait SealedInstance: InstanceGate {
     /// Clock instance
+    #[cfg(not(feature = "_mcxn"))]
     const CLOCK_INSTANCE: WwdtInstance;
+    /// The instance number, `n` in `WWDTn`.
+    #[cfg(feature = "_mcxn")]
+    const INDEX: usize;
 
     fn info() -> &'static Info;
 }
@@ -294,8 +335,11 @@ macro_rules! impl_wwdt_instance {
     ($n:literal) => {
         pastey::paste! {
             impl $crate::wwdt::SealedInstance for $crate::peripherals::[<WWDT $n>] {
+                #[cfg(not(feature = "_mcxn"))]
                 const CLOCK_INSTANCE: $crate::clocks::periph_helpers::WwdtInstance =
                     $crate::clocks::periph_helpers::WwdtInstance::[<Wwdt $n>];
+                #[cfg(feature = "_mcxn")]
+                const INDEX: usize = $n;
 
                 fn info() -> &'static $crate::wwdt::Info {
                     static INFO: $crate::wwdt::Info = $crate::wwdt::Info {
