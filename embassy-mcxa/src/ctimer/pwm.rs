@@ -532,10 +532,12 @@ impl<'d> SetDutyCycle for Pwm<'d> {
             return Err(PwmError::InvalidDutyCycle);
         }
 
+        // The output is low until the counter reaches the match value and
+        // high from there to the end of the period.
         self.info
             .regs()
             .msr(self.duty_ch.number().into())
-            .write(|w| w.set_match_shadow(u32::from(duty)));
+            .write(|w| w.set_match_shadow(u32::from(max_duty - duty)));
 
         Ok(())
     }
