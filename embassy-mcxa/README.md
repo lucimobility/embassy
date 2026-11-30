@@ -96,6 +96,14 @@ through the 8-bit `ADCnCLKDIV`. The driver enables VREF's low-power bandgap,
 which supplies the ADC bias current. The temperature sensor is not supported on
 MCXN yet.
 
+The `opamp` module drives OPAMP0 to OPAMP2, on the parts that have them, in
+buffer, noninverting, inverting, PGA and standalone modes, with the reference
+buffer's DAC, `VDD_ANA/2`, VREFO and 0.52 V inputs. `Opamp` hands out
+`AnyAdcPin`s for the amplifier's internal output (`OPAMPx_INT`), its reference
+(`OPAMPx_OBS`) and its output pad. The INN pads have no GPIO function, so they
+have no pin tokens. Trigger mode, which switches between the two positive
+inputs, is not supported.
+
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
 other chip selections. Use the ordinary

@@ -1082,6 +1082,16 @@ impl<T> AnyAdcPin<T> {
     fn internal(channel: u8, side: Side) -> Peri<'static, Self> {
         // Safety: internal channels don't gate or own anything, so it's fine
         // to give out as many as the user asks.
+        unsafe { Self::unowned(channel, side) }
+    }
+
+    /// A channel whose pad, if any, the ADC leaves as it is.
+    ///
+    /// # Safety
+    ///
+    /// Any pad the channel converts must be in analog use for `'a`.
+    #[allow(dead_code)]
+    pub(crate) unsafe fn unowned<'a>(channel: u8, side: Side) -> Peri<'a, Self> {
         unsafe {
             Peri::new_unchecked(Self {
                 channel,

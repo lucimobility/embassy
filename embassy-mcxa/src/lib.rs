@@ -105,6 +105,8 @@ pub mod spi;
 pub mod trng;
 #[cfg(feature = "_mcxn")]
 pub mod els;
+#[cfg(mcx_n_opamp)]
+pub mod opamp;
 #[cfg(mcxa_wwdt)]
 pub mod wwdt;
 

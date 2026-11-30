@@ -96,6 +96,7 @@ fn main() {
         generated.push(generate_mcxn_pcr_dispatch());
         generated.push(generate_mcxn_gpio_clock_enable());
         generated.push(generate_mcxn_adc_pin_impls());
+        generated.push(generate_mcxn_opamp_pin_impls());
     }
     generated.extend([generate_dma_requests_enum(), generate_dma_impls()]);
     if !is_mcxn() {
@@ -241,6 +242,7 @@ fn generate_cc_gates() -> TokenStream {
                 || is_numbered(peripheral.name, "LPSPI")
                 || is_numbered(peripheral.name, "ADC")
                 || is_numbered(peripheral.name, "VREF")
+                || is_numbered(peripheral.name, "OPAMP")
                 || is_numbered(peripheral.name, "DMA")
                 || peripheral.name == "OSTIMER0")
         {
@@ -318,7 +320,7 @@ fn generate_instance_calls() -> TokenStream {
         "adc", "cmp", "crc", "dac", "gpio", "trng", "wwdt", "ctimer", "lpi2c", "i3c", "lpuart", "lpspi", "flexspi",
         "can",
     ];
-    const MCXN_REQUIRES_INSTANCE: &[&str] = &["adc", "gpio", "lpuart", "lpi2c", "lpspi"];
+    const MCXN_REQUIRES_INSTANCE: &[&str] = &["adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp"];
     let requires_instance = if is_mcxn() {
         MCXN_REQUIRES_INSTANCE
     } else {
@@ -524,6 +526,34 @@ fn generate_mcxn_adc_pin_impls() -> TokenStream {
                 generated.extend(quote! {
                     #feature_gate
                     crate::impl_adc_pin!(#pin_name, #adc_name, #channel, #side);
+                });
+            }
+        }
+    }
+
+    generated
+}
+
+fn generate_mcxn_opamp_pin_impls() -> TokenStream {
+    let mut generated = TokenStream::new();
+
+    for opamp in METADATA.peripherals.iter().filter(|p| is_numbered(p.name, "OPAMP")) {
+        let opamp_name = format_ident!("{}", opamp.name);
+        for signal in opamp.direct_signals() {
+            // INN is on a dedicated analog pad with no GPIO function.
+            if !matches!(signal.name, "INP0" | "INP1" | "OUT") {
+                continue;
+            }
+            let kind = format_ident!("{}", signal.name);
+            for pin in signal.pins {
+                if !METADATA.pins.iter().any(|p| p.name == pin.pin) {
+                    continue;
+                }
+                let pin_name = format_ident!("{}", pin.pin);
+                let feature_gate = pin_feature_gate(pin.pin);
+                generated.extend(quote! {
+                    #feature_gate
+                    crate::impl_opamp_pin!(#pin_name, #opamp_name, #kind);
                 });
             }
         }
