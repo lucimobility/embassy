@@ -118,6 +118,18 @@ while it exists. Input pin traits are generated from the PAC metadata (CMP0's
 positive input 5. Round-robin scanning, DMA and the output pin are not
 supported.
 
+The clock profile can start the system oscillator (`ClocksConfig::sosc`, 16 to
+66 MHz, crystal or external clock), which drives `clk_in` and can be PLL0's
+reference (`MainClock::Pll0At150mFromSosc`, for a multiple of 6 MHz such as the
+FRDM-MCXN947's 24 MHz). `ClocksConfig::osc32k` starts the 32.768 kHz crystal in
+normal mode with the internal load capacitors (0 to 30 pF per pin) and gates it
+to every domain. VBAT keeps OSC32K across resets: a running oscillator with the
+same settings is adopted, an unlocked one with other settings is restarted, and
+`Clocks::osc32k_status` reports a locked mismatch.
+
+The RTC uses the MCXA5xx IRTC driver, from FRO16K or OSC32K, and can drive its
+32 kHz or 1 Hz output on `RTC_CLKOUT` (P5_3) with `Rtc::new_with_clkout`.
+
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
 other chip selections. Use the ordinary

@@ -18,6 +18,7 @@ use cortex_m::peripheral::SCB;
 pub use self::power::CoreVoltage;
 use crate::pac;
 
+mod osc;
 mod pll;
 mod power;
 
@@ -39,6 +40,11 @@ pub mod config {
         /// startup code does on every MCXN part: changing the rail would
         /// otherwise reset the chip.
         Pll0At150m,
+        /// PLL0 at 150 MHz from the system oscillator, with the core rail at
+        /// 1.2 V as for [`Self::Pll0At150m`]. [`ClocksConfig::sosc`] must be
+        /// set, with a frequency that is a multiple of 6 MHz (such as 24 MHz).
+        /// FIRC still runs at 48 MHz for `fro_hf`.
+        Pll0At150mFromSosc,
     }
 
     /// MCXN clock configuration.
@@ -53,6 +59,120 @@ pub mod config {
         /// [`FlexcommClockSel::FroHfDiv`](super::periph_helpers::FlexcommClockSel::FroHfDiv).
         /// `None` leaves the divider halted, as at reset.
         pub fro_hf_div: Option<super::periph_helpers::Div8>,
+        /// Start the system oscillator (SOSC) on `XTAL48M`/`EXTAL48M` (P1_30
+        /// and P1_31), which drives `clk_in`. `None` leaves it off. Those two
+        /// pads must not be used for anything else.
+        pub sosc: Option<Sosc>,
+        /// Start the 32.768 kHz crystal oscillator (OSC32K, on `EXTAL32K` P5_0
+        /// and `XTAL32K` P5_1) in normal mode. `None` leaves it as it is: VBAT
+        /// keeps it running across resets.
+        pub osc32k: Option<Osc32k>,
+    }
+
+    /// Internal load capacitance on one OSC32K pin, 0 to 30 pF in 2 pF steps
+    /// (`OSCCTLA[EXTAL_CAP_SEL]`/`[XTAL_CAP_SEL]`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    pub struct Osc32kCap(u8);
+
+    impl Osc32kCap {
+        /// `pf` picofarads; `None` unless it is even and at most 30.
+        pub const fn from_pf(pf: u8) -> Option<Self> {
+            if pf <= 30 && pf.is_multiple_of(2) {
+                Some(Self(pf / 2))
+            } else {
+                None
+            }
+        }
+
+        /// The capacitance in picofarads.
+        pub const fn pf(self) -> u8 {
+            self.0 * 2
+        }
+
+        pub(crate) const fn bits(self) -> u8 {
+            self.0
+        }
+    }
+
+    /// OSC32K amplifier gain for the crystal's ESR (`OSCCTLA[COARSE_AMP_GAIN]`;
+    /// see the datasheet for the ranges).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[repr(u8)]
+    pub enum Osc32kGain {
+        /// ESR range 0.
+        EsrRange0 = 0,
+        /// ESR range 1.
+        EsrRange1 = 1,
+        /// ESR range 2.
+        EsrRange2 = 2,
+        /// ESR range 3.
+        EsrRange3 = 3,
+    }
+
+    /// OSC32K configuration for normal mode with the internal load capacitor
+    /// banks. Normal mode keeps the banks connected, so it suits boards
+    /// without external load capacitors.
+    ///
+    /// The total load on each pin is the selected capacitance plus the pin
+    /// and PCB parasitics; choose them for the crystal's specified load.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[non_exhaustive]
+    pub struct Osc32k {
+        /// Capacitance on `EXTAL32K`.
+        pub extal_cap: Osc32kCap,
+        /// Capacitance on `XTAL32K`.
+        pub xtal_cap: Osc32kCap,
+        /// Amplifier gain.
+        pub gain: Osc32kGain,
+        /// Lock the oscillator settings (`OSCLCKA`) until a VBAT power-on
+        /// reset.
+        pub lock: bool,
+    }
+
+    impl Osc32k {
+        /// Normal mode with `cap` on both pins and `gain`, unlocked.
+        pub const fn new(cap: Osc32kCap, gain: Osc32kGain) -> Self {
+            Self {
+                extal_cap: cap,
+                xtal_cap: cap,
+                gain,
+                lock: false,
+            }
+        }
+    }
+
+    /// The system oscillator's input.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    pub enum SoscMode {
+        /// A crystal between `XTAL48M` and `EXTAL48M`, driven by the internal
+        /// oscillator.
+        Crystal,
+        /// An external clock on `EXTAL48M`.
+        ExternalClock,
+    }
+
+    /// System oscillator configuration.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    pub struct Sosc {
+        /// Crystal or input frequency in hertz, 16 to 66 MHz.
+        pub frequency: u32,
+        /// Crystal or external clock.
+        pub mode: SoscMode,
+    }
+
+    impl Sosc {
+        /// A crystal of `frequency` hertz, such as the FRDM-MCXN947's 24 MHz.
+        pub const fn crystal(frequency: u32) -> Self {
+            Self {
+                frequency,
+                mode: SoscMode::Crystal,
+            }
+        }
     }
 }
 
@@ -82,9 +202,38 @@ pub struct Clocks {
     pub pll0_clk: Option<Clock>,
     /// FIRC's 48 MHz output through `FROHFDIV`, when configured.
     pub fro_hf_div: Option<Clock>,
+    /// `clk_in`, from the system oscillator, when configured.
+    pub clk_in: Option<Clock>,
+    /// The 32.768 kHz crystal oscillator, when it runs.
+    pub osc32k: Option<Clock>,
+    /// What OSC32K setup did.
+    pub osc32k_status: Osc32kStatus,
     /// The core rail voltage, as read back after initialization. `None` if
     /// the enabled regulator reports a reserved level.
     pub core_voltage: Option<CoreVoltage>,
+}
+
+/// Outcome of OSC32K setup against the oscillator retained in the VBAT
+/// domain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+pub enum Osc32kStatus {
+    /// OSC32K was not requested.
+    #[default]
+    NotRequested,
+    /// It runs with the requested settings: started now, or already running
+    /// with them.
+    Requested,
+    /// An unlocked oscillator ran with other settings and was restarted. The
+    /// RTC loses up to the start-up time once.
+    Restarted,
+    /// A locked oscillator runs with other settings. It keeps running; the
+    /// requested settings apply after a VBAT power-on reset.
+    LockedMismatch,
+    /// A locked oscillator is disabled. There is no 32 kHz crystal clock until
+    /// a VBAT power-on reset.
+    LockedDisabled,
 }
 
 /// Startup phase retained in diagnostics when hardware does not settle.
@@ -110,6 +259,10 @@ pub enum ClockPhase {
     Pll0,
     /// Start the `FROHFDIV` divider.
     FroHfDiv,
+    /// Start and validate the system oscillator (SOSC).
+    Sosc,
+    /// Start the 32.768 kHz crystal oscillator (OSC32K).
+    Osc32k,
     /// Enable or disable a peripheral's register-interface clock.
     PeripheralGate,
     /// Assert, release, or verify a peripheral reset.
@@ -128,6 +281,8 @@ impl core::fmt::Display for ClockPhase {
             Self::Firc => "FIRC setup",
             Self::Pll0 => "PLL0 setup",
             Self::FroHfDiv => "fro_hf_div setup",
+            Self::Sosc => "SOSC setup",
+            Self::Osc32k => "OSC32K setup",
             Self::PeripheralGate => "peripheral clock gating",
             Self::PeripheralReset => "peripheral reset",
         })
@@ -159,6 +314,9 @@ pub enum ClockError {
     FlexcommClockMismatch(u8),
     /// A peripheral selected a clock source that [`init`] did not enable.
     SourceDisabled,
+    /// The configuration asks for something the hardware cannot do, such as
+    /// a system oscillator frequency outside 16 to 66 MHz.
+    InvalidConfig,
 }
 
 impl core::fmt::Display for ClockError {
@@ -172,6 +330,7 @@ impl core::fmt::Display for ClockError {
             Self::FlexcommInUse(n) => write!(f, "LP_FLEXCOMM{n} is in use by another personality"),
             Self::FlexcommClockMismatch(n) => write!(f, "LP_FLEXCOMM{n} is shared with a different functional clock"),
             Self::SourceDisabled => f.write_str("the selected clock source is not enabled"),
+            Self::InvalidConfig => f.write_str("the clock configuration is not supported"),
         }
     }
 }
@@ -244,9 +403,25 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
         });
         wait(ClockPhase::SlowDivider, || !syscon.slowclkdiv().read().unstab())?;
 
+        let clk_in = match &config.sosc {
+            None => None,
+            Some(sosc) => Some(Clock {
+                frequency: osc::configure_sosc(sosc)?,
+            }),
+        };
+
         let (main_hz, scs, pll0_clk) = match config.main_clock {
             config::MainClock::Fro12m => (SIRC_HZ, SCS_SIRC, None),
-            config::MainClock::Pll0At150m => {
+            config::MainClock::Pll0At150m | config::MainClock::Pll0At150mFromSosc => {
+                let source = match config.main_clock {
+                    config::MainClock::Pll0At150mFromSosc => {
+                        pll::Pll0Source::Sosc(clk_in.ok_or(ClockError::InvalidConfig)?.frequency)
+                    }
+                    _ => pll::Pll0Source::Firc,
+                };
+                if source.ndiv().is_none() {
+                    return Err(ClockError::InvalidConfig);
+                }
                 let voltage = power::CoreVoltage::Over;
                 let rwsc = power::flash_wait_states(voltage, pll::PLL0_HZ)
                     .ok_or(ClockError::InvalidReadback(ClockPhase::MainSource))?;
@@ -258,7 +433,7 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
                 power::raise_flash_wait_states(rwsc);
                 power::set_sram_voltage(voltage)?;
                 pll::configure_firc_48m()?;
-                let hz = pll::configure_pll0_150m()?;
+                let hz = pll::configure_pll0_150m(source)?;
                 attach(SCS_PLL0)?;
                 (hz, SCS_PLL0, Some(Clock { frequency: hz }))
             }
@@ -303,6 +478,16 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
             }
         };
 
+        let osc32k_status = match &config.osc32k {
+            None => Osc32kStatus::NotRequested,
+            Some(osc32k) => osc::configure_osc32k(osc32k)?,
+        };
+        let osc32k = matches!(
+            osc32k_status,
+            Osc32kStatus::Requested | Osc32kStatus::Restarted | Osc32kStatus::LockedMismatch
+        )
+        .then_some(Clock { frequency: 32_768 });
+
         let divider = syscon.ahbclkdiv().read();
         let slow = syscon.slowclkdiv().read();
         if scg.csr().read().scs().to_bits() != scs || divider.div() != 0 {
@@ -319,6 +504,9 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
             clk_1m: Clock { frequency: 1_000_000 },
             pll0_clk,
             fro_hf_div,
+            clk_in,
+            osc32k,
+            osc32k_status,
             core_voltage: power::core_voltage(),
         });
         Ok(())

@@ -99,6 +99,7 @@ fn main() {
         generated.push(generate_mcxn_opamp_pin_impls());
         generated.push(generate_ctimer_pin_impls());
         generated.push(generate_mcxn_cmp_pin_impls());
+        generated.push(generate_mcxn_rtc_clkout_pin_impls());
     }
     generated.extend([generate_dma_requests_enum(), generate_dma_impls()]);
     if !is_mcxn() {
@@ -242,6 +243,7 @@ fn generate_cc_gates() -> TokenStream {
                 || is_numbered(peripheral.name, "OPAMP")
                 || is_numbered(peripheral.name, "CTIMER")
                 || is_numbered(peripheral.name, "CMP")
+                || is_numbered(peripheral.name, "RTC")
                 || is_numbered(peripheral.name, "DMA")
                 || peripheral.name == "OSTIMER0")
         {
@@ -267,10 +269,10 @@ fn generate_cc_gates() -> TokenStream {
         let bit = format_ident!("{}", gate.bit);
 
         if is_mcxn() {
-            let reset = reset.expect("Supported MCXN peripherals require a reset gate");
-            let reset_bit = format_ident!("{}", gate.reset_bit());
             let group = prefix_num(gate.enable, "ahbclkctrl").expect("MCXN AHB clock register");
             let group = proc_macro2::Literal::usize_unsuffixed(group as usize);
+            let reset = reset.expect("Supported MCXN peripherals require a reset gate");
+            let reset_bit = format_ident!("{}", gate.reset_bit());
             generated.extend(quote! {
                 crate::impl_mcxn_gate!(#peripheral_name, #enable, #reset, #bit, #reset_bit, #group);
             });
@@ -622,6 +624,25 @@ fn generate_mcxn_cmp_pin_impls() -> TokenStream {
         }
     }
 
+    generated
+}
+
+/// The RTC's `CLKOUT` pad, from the RTC signals.
+fn generate_mcxn_rtc_clkout_pin_impls() -> TokenStream {
+    let mut generated = TokenStream::new();
+    for rtc in METADATA.peripherals.iter().filter(|p| p.name == "RTC0") {
+        for signal in rtc.signals.iter().filter(|s| s.name == "CLKOUT") {
+            for pin in signal.pins {
+                let pin_name = format_ident!("{}", pin.pin);
+                let mux = format_ident!("Mux{}", pin.alt);
+                let gate = pin_feature_gate(pin.pin);
+                generated.extend(quote! {
+                    #gate
+                    crate::impl_rtc_clkout_pin!(#pin_name, #mux);
+                });
+            }
+        }
+    }
     generated
 }
 

@@ -91,7 +91,7 @@ pub mod ostimer;
 pub mod perf_counters;
 #[cfg(mcxa_cmc)]
 pub mod reset_reason;
-#[cfg(mcxa_rtc5xx)]
+#[cfg(any(mcxa_rtc5xx, mcx_n_rtc))]
 #[path = "rtc/mcxa5xx.rs"]
 pub mod rtc;
 #[cfg(mcxa_rtc2xx)]

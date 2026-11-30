@@ -1,4 +1,8 @@
 //! RTC DateTime driver.
+//!
+//! On MCXN the RTC runs from FRO16K or the 32.768 kHz crystal (OSC32K), both
+//! from the VBAT domain's index-0 outputs, and its 32 kHz or 1 Hz output can
+//! drive `RTC_CLKOUT` (see [`Rtc::new_with_clkout`]).
 use core::marker::PhantomData;
 use core::mem::DropGuard;
 
@@ -84,7 +88,39 @@ impl SealedInstance for crate::peripherals::RTC0 {
 }
 
 impl Instance for crate::peripherals::RTC0 {
+    #[cfg(not(feature = "_mcxn"))]
     type Interrupt = crate::interrupt::typelevel::RTC0;
+    #[cfg(feature = "_mcxn")]
+    type Interrupt = crate::interrupt::typelevel::RTC;
+}
+
+/// The `RTC_CLKOUT` pad.
+#[cfg(feature = "_mcxn")]
+#[allow(private_bounds)]
+pub trait ClkoutPin: crate::gpio::GpioPin + sealed::SealedClkoutPin + PeripheralType {}
+
+#[cfg(feature = "_mcxn")]
+pub(crate) mod sealed {
+    pub trait SealedClkoutPin {
+        fn mux(&self);
+    }
+}
+
+#[cfg(feature = "_mcxn")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_rtc_clkout_pin {
+    ($pin:ident, $mux:ident) => {
+        impl $crate::rtc::sealed::SealedClkoutPin for $crate::peripherals::$pin {
+            fn mux(&self) {
+                use $crate::gpio::SealedPin;
+                self.set_pull($crate::gpio::Pull::Disabled);
+                self.set_enable_input_buffer(false);
+                self.set_function($crate::gpio::Mux::$mux);
+            }
+        }
+        impl $crate::rtc::ClkoutPin for $crate::peripherals::$pin {}
+    };
 }
 
 /// Month
@@ -362,6 +398,12 @@ impl Config {
         self.clksel = clksel;
         self
     }
+
+    /// Set the clock output (`CTRL[CLKOUT]`) to the RTC's clock output pin.
+    pub fn with_clkout(mut self, clkout: Clkout) -> Self {
+        self.clkout = clkout;
+        self
+    }
 }
 
 /// Value every RTC register reads back while the block is resynchronizing.
@@ -452,11 +494,43 @@ pub struct Rtc<'a> {
     info: &'static Info,
     _freq: u32,
     _wg: Option<WakeGuard>,
+    #[cfg(feature = "_mcxn")]
+    _clkout: Option<Peri<'a, crate::gpio::AnyPin>>,
 }
 
 impl<'a> Rtc<'a> {
     const BASE_YEAR: i16 = 2112;
 
+    /// The wake guard that keeps `clk` running.
+    #[cfg(not(feature = "_mcxn"))]
+    fn wake_guard(clk: &Clock) -> Option<WakeGuard> {
+        WakeGuard::for_power(&clk.power)
+    }
+
+    #[cfg(feature = "_mcxn")]
+    fn wake_guard(_clk: &Clock) -> Option<WakeGuard> {
+        None
+    }
+
+    /// The clock `clksel` selects. On MCXN the RTC takes `clk_16k[0]` and
+    /// `xtal32k[0]` (RM Figure 140); FRO16K's output is gated on here, and
+    /// OSC32K must have been started by the clock setup.
+    #[cfg(feature = "_mcxn")]
+    fn selected_clock(clksel: ClkSel) -> Result<Clock, SetupError> {
+        match clksel {
+            ClkSel::Clk16384 => {
+                let vbat = pac::VBAT0;
+                if !vbat.froctla().read().fro_en() {
+                    return Err(SetupError::ClockSetup);
+                }
+                vbat.froclke().modify(|w| w.set_clke(w.clke() | 1));
+                Ok(Clock { frequency: 16_384 })
+            }
+            ClkSel::Clk32768 => with_clocks(|c| c.osc32k).flatten().ok_or(SetupError::ClockSetup),
+        }
+    }
+
+    #[cfg(not(feature = "_mcxn"))]
     fn selected_clock(clksel: ClkSel) -> Result<Clock, SetupError> {
         // RTC uses the VBAT-domain outputs, not the system/core outputs.
         // A retained but unadvertised source is not an initialization opt-in.
@@ -487,6 +561,11 @@ impl<'a> Rtc<'a> {
     ) -> Result<(Self, RtcTimeProvider<'a>), SetupError> {
         let info = T::info();
 
+        // MCXN gates the RTC's register interface in AHBCLKCTRL1. Enable it
+        // only: the RTC keeps time in the VBAT domain across resets.
+        #[cfg(feature = "_mcxn")]
+        <crate::peripherals::RTC0 as crate::clocks::Gate>::enable().map_err(|_| SetupError::ClockSetup)?;
+
         // The RTC is NOT gated by the MRCC, but the clock selected by
         // CTRL[CLK_SEL] must actually be running: the register block stays in
         // its resynchronizing state for as long as it is not (RM 38.3.1.2).
@@ -500,8 +579,10 @@ impl<'a> Rtc<'a> {
         let mut inst = Self {
             info,
             _inst: PhantomData,
-            _wg: WakeGuard::for_power(&clk.power),
+            _wg: Self::wake_guard(&clk),
             _freq: clk.frequency,
+            #[cfg(feature = "_mcxn")]
+            _clkout: None,
         };
 
         inst.set_configuration(&config)?;
@@ -519,9 +600,25 @@ impl<'a> Rtc<'a> {
         Ok((inst, time_provider))
     }
 
+    /// Like [`Rtc::new`], with the RTC's clock output on `clkout`. Select the
+    /// output with [`Config::with_clkout`]: [`Clkout::Main`] gives the RTC's
+    /// 32.768 kHz or 16.384 kHz clock.
+    #[cfg(feature = "_mcxn")]
+    pub fn new_with_clkout<T: Instance>(
+        inst: Peri<'a, T>,
+        irq: impl crate::interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'a,
+        clkout: Peri<'a, impl ClkoutPin>,
+        config: Config,
+    ) -> Result<(Self, RtcTimeProvider<'a>), SetupError> {
+        let (mut rtc, provider) = Self::new(inst, irq, config)?;
+        clkout.mux();
+        rtc._clkout = Some(clkout.into());
+        Ok((rtc, provider))
+    }
+
     fn set_configuration(&mut self, config: &Config) -> Result<(), SetupError> {
         let clk = Self::selected_clock(config.clksel)?;
-        let wg = WakeGuard::for_power(&clk.power);
+        let wg = Self::wake_guard(&clk);
 
         // RM 38.3.1.2-3: FFFEh is normal for two oscillator cycles after the
         // selected clock becomes available. Wait outside the protected-write
