@@ -29,6 +29,11 @@
 //! valid reference separately. External inputs have their digital buffers and
 //! pulls disabled; do not leave analog inputs floating in a real application.
 //!
+//! On MCXN, the comparator and its DAC are powered through `SPC ACTIVE_CFG1`
+//! while the driver exists, and the filter clock is the FRO16K (`clk_16k[1]`
+//! for CMP0 and CMP1, `clk_16k[2]` for CMP2), which must be running in VBAT.
+//! [`OpampInput`] selects an OPAMP's internal output as the positive input.
+//!
 //! # Not yet supported
 //!
 //! - Externally sampled/windowed modes, round-robin scanning and DMA.
@@ -44,8 +49,12 @@ use core::num::NonZeroU8;
 use embassy_time::{Duration, Instant, Timer};
 use maitake_sync::WaitCell;
 
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::{CmpConfig, CmpInstance, SPConfHelper};
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::{ClockError, Gate, WakeGuard, enable_and_reset, with_clocks};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::{ClockError, WakeGuard};
 use crate::gpio::{AnyPin, GpioPin, Pull, SealedPin};
 use crate::interrupt::typelevel::{Binding, Interrupt};
 pub use crate::pac::cmp::Hystctr as Hysteresis;
@@ -211,6 +220,18 @@ pub(crate) struct Input<'d> {
     dac: Option<DacInput>,
 }
 
+impl Input<'_> {
+    /// An internal source, with no pin or DAC.
+    #[cfg(all(feature = "_mcxn", mcx_n_opamp))]
+    pub(crate) fn internal(channel: u8) -> Self {
+        Self {
+            channel,
+            pin: None,
+            dac: None,
+        }
+    }
+}
+
 pub(crate) mod sealed {
     pub(crate) trait Mode {}
     pub(crate) trait PositivePin<T> {
@@ -281,6 +302,42 @@ impl<'d, T: Instance> sealed::Negative<'d, T> for DacInput {
 }
 impl<'d, T: Instance> NegativeInput<'d, T> for DacInput {}
 
+/// An OPAMP's internal output (`OPAMPn_INT`) as positive input 5 of the
+/// comparator with the same index (RM Table 375). It borrows the
+/// [`Opamp`](crate::opamp::Opamp), which must stay configured while the
+/// comparator uses it.
+#[cfg(all(feature = "_mcxn", mcx_n_opamp))]
+pub struct OpampInput<'d, T> {
+    _opamp: PhantomData<&'d T>,
+}
+
+#[cfg(all(feature = "_mcxn", mcx_n_opamp))]
+impl<'d, T> OpampInput<'d, T> {
+    pub(crate) fn new() -> Self {
+        Self { _opamp: PhantomData }
+    }
+}
+
+/// Accept OPAMPn's internal output as CMPn's positive input 5.
+#[cfg(all(feature = "_mcxn", mcx_n_opamp))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_cmp_opamp_input {
+    ($opamp:ident, $cmp:ident) => {
+        impl<'d> $crate::cmp::sealed::Positive<'d, $crate::peripherals::$cmp>
+            for $crate::cmp::OpampInput<'d, $crate::peripherals::$opamp>
+        {
+            fn into_input(self) -> $crate::cmp::Input<'d> {
+                $crate::cmp::Input::internal(5)
+            }
+        }
+        impl<'d> $crate::cmp::PositiveInput<'d, $crate::peripherals::$cmp>
+            for $crate::cmp::OpampInput<'d, $crate::peripherals::$opamp>
+        {
+        }
+    };
+}
+
 /// Driver setup failure.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -334,10 +391,16 @@ impl sealed::Mode for Async {}
 impl Mode for Async {}
 impl AsyncMode for Async {}
 
+// Not every MCXN part has all three comparators.
+#[cfg_attr(feature = "_mcxn", allow(dead_code))]
 pub(crate) enum Registers {
     Cmp0(pac::cmp::Cmp),
     #[cfg(feature = "_mcxa2xx")]
     Cmp1(pac::cmp::Cmp1),
+    #[cfg(feature = "_mcxn")]
+    Cmp1(pac::cmp::Cmp),
+    #[cfg(feature = "_mcxn")]
+    Cmp2(pac::cmp::Cmp),
 }
 
 // CMP0 and CMP1 retain distinct views of the external-trigger configuration.
@@ -346,8 +409,10 @@ macro_rules! with_regs {
     ($this:expr, $r:ident, $body:expr) => {
         match &$this {
             Registers::Cmp0($r) => $body,
-            #[cfg(feature = "_mcxa2xx")]
+            #[cfg(any(feature = "_mcxa2xx", feature = "_mcxn"))]
             Registers::Cmp1($r) => $body,
+            #[cfg(feature = "_mcxn")]
+            Registers::Cmp2($r) => $body,
         }
     };
 }
@@ -356,8 +421,10 @@ impl Registers {
     fn disable_round_robin(&self) {
         match self {
             Self::Cmp0(r) => r.rrcr0().modify(|w| w.set_rr_en(false)),
-            #[cfg(feature = "_mcxa2xx")]
+            #[cfg(any(feature = "_mcxa2xx", feature = "_mcxn"))]
             Self::Cmp1(r) => r.rrcr0().modify(|w| w.set_rr_en(false)),
+            #[cfg(feature = "_mcxn")]
+            Self::Cmp2(r) => r.rrcr0().modify(|w| w.set_rr_en(false)),
         }
     }
 }
@@ -365,8 +432,18 @@ impl Registers {
 pub(crate) struct Info {
     pub(crate) regs: Registers,
     pub(crate) wait_cell: WaitCell,
+    #[cfg(not(feature = "_mcxn"))]
     pub(crate) instance: CmpInstance,
+    #[cfg(not(feature = "_mcxn"))]
     pub(crate) disable_clock: unsafe fn(),
+    /// The instance number, `n` in `CMPn`.
+    #[cfg(feature = "_mcxn")]
+    pub(crate) index: usize,
+    /// Release and enable the bus clock, for an instance with a gate.
+    #[cfg(feature = "_mcxn")]
+    pub(crate) enable_bus: unsafe fn() -> Result<(), ClockError>,
+    #[cfg(feature = "_mcxn")]
+    pub(crate) disable_bus: unsafe fn(),
     pub(crate) disable_interrupt: fn(),
 }
 unsafe impl Sync for Info {}
@@ -387,7 +464,12 @@ impl Info {
     }
 }
 
+#[cfg(not(feature = "_mcxn"))]
 pub(crate) trait SealedInstance: Gate<MrccPeriphConfig = CmpConfig> {
+    fn info() -> &'static Info;
+}
+#[cfg(feature = "_mcxn")]
+pub(crate) trait SealedInstance {
     fn info() -> &'static Info;
 }
 /// Comparator instance with sealed register/pin information.
@@ -400,6 +482,73 @@ pub trait Instance: SealedInstance + PeripheralType + 'static + Send {
 pub(crate) fn disable_interrupt<T: Instance>() {
     T::Interrupt::disable();
     T::Interrupt::unpend();
+}
+
+/// Enable the comparator's clocks, returning the filter clock frequency.
+#[cfg(not(feature = "_mcxn"))]
+fn enable_clock<T: Instance>(filtered: bool) -> Result<(u32, Option<WakeGuard>), ClockError> {
+    let clock = CmpConfig {
+        instance: T::info().instance,
+        filtered,
+    };
+    // SAFETY: the peripheral token proves exclusive ownership.
+    let parts = unsafe { enable_and_reset::<T>(&clock) }?;
+    Ok((parts.freq, parts.wake_guard))
+}
+
+/// Enable the comparator's bus clock and power, and its filter clock when
+/// filtered, returning the filter clock frequency.
+#[cfg(feature = "_mcxn")]
+fn enable_clock<T: Instance>(filtered: bool) -> Result<(u32, Option<WakeGuard>), ClockError> {
+    let info = T::info();
+    let freq = filter_clock(info, filtered)?.0;
+    // SAFETY: the peripheral token proves exclusive ownership.
+    unsafe { (info.enable_bus)()? };
+    crate::clocks::periph_helpers::set_cmp_power(info.index, true);
+    Ok((freq, None))
+}
+
+/// The filter clock for a configuration change.
+#[cfg(not(feature = "_mcxn"))]
+fn filter_clock(info: &Info, filtered: bool) -> Result<(u32, Option<WakeGuard>), ClockError> {
+    let clock = CmpConfig {
+        instance: info.instance,
+        filtered,
+    };
+    let parts = with_clocks(move |clocks| clock.pre_enable_config(clocks)).ok_or(ClockError::NeverInitialized)??;
+    Ok((parts.freq, parts.wake_guard))
+}
+
+/// The filter clock for a configuration change.
+#[cfg(feature = "_mcxn")]
+fn filter_clock(info: &Info, filtered: bool) -> Result<(u32, Option<WakeGuard>), ClockError> {
+    if filtered {
+        Ok((
+            crate::clocks::periph_helpers::enable_cmp_filter_clock(info.index)?,
+            None,
+        ))
+    } else {
+        Ok((0, None))
+    }
+}
+
+/// Bus clock control for an instance without a gate.
+#[cfg(feature = "_mcxn")]
+#[doc(hidden)]
+pub(crate) unsafe fn ungated_bus_enable() -> Result<(), ClockError> {
+    Ok(())
+}
+
+#[cfg(feature = "_mcxn")]
+#[doc(hidden)]
+pub(crate) unsafe fn ungated_bus_disable() {}
+
+#[cfg(feature = "_mcxn")]
+#[doc(hidden)]
+#[allow(dead_code)]
+pub(crate) unsafe fn gated_bus_enable<G: crate::clocks::Gate>() -> Result<(), ClockError> {
+    // SAFETY: the caller owns the instance.
+    unsafe { G::initialize() }
 }
 
 /// Peripheral-instance-erased continuous comparator.
@@ -427,14 +576,10 @@ impl<'d, M: Mode> Cmp<'d, M> {
             return Err(SetupError::SameInput);
         }
         let info = T::info();
-        let clock = CmpConfig {
-            instance: info.instance,
-            filtered: config.filter != Filter::Disabled,
-        };
         critical_section::with(|_| {
             T::Interrupt::disable();
-            // SAFETY: the peripheral token proves exclusive ownership.
-            let parts = unsafe { enable_and_reset::<T>(&clock) }.map_err(SetupError::ClockSetup)?;
+            let (freq, wake_guard) =
+                enable_clock::<T>(config.filter != Filter::Disabled).map_err(SetupError::ClockSetup)?;
             info.mask();
             with_regs!(info.regs, r, {
                 r.ccr0().write(|_| {});
@@ -449,7 +594,7 @@ impl<'d, M: Mode> Cmp<'d, M> {
                 config,
                 settling_us: 0,
                 ready_at: None,
-                _wg: parts.wake_guard,
+                _wg: wake_guard,
                 _mode: PhantomData,
             };
             for pin in inst.pins.iter().flatten() {
@@ -464,7 +609,7 @@ impl<'d, M: Mode> Cmp<'d, M> {
                     w.set_msel(negative.channel.into());
                 })
             );
-            inst.apply_configuration(config, parts.freq);
+            inst.apply_configuration(config, freq);
             Ok(inst)
         })
     }
@@ -563,15 +708,10 @@ impl<'d, M: Mode> Cmp<'d, M> {
             if self.is_enabled() {
                 return Err(ConfigError::Enabled);
             }
-            let clock = CmpConfig {
-                instance: self.info.instance,
-                filtered: config.filter != Filter::Disabled,
-            };
-            let parts = with_clocks(move |clocks| clock.pre_enable_config(clocks))
-                .ok_or(ConfigError::ClockSetup(ClockError::NeverInitialized))?
-                .map_err(ConfigError::ClockSetup)?;
-            self.apply_configuration(*config, parts.freq);
-            self._wg = parts.wake_guard;
+            let (freq, wake_guard) =
+                filter_clock(self.info, config.filter != Filter::Disabled).map_err(ConfigError::ClockSetup)?;
+            self.apply_configuration(*config, freq);
+            self._wg = wake_guard;
             Ok(())
         })
     }
@@ -802,7 +942,15 @@ impl<M: Mode> Drop for Cmp<'_, M> {
             cortex_m::asm::dsb();
             // SAFETY: sources and NVIC are disabled, pending state is cleared,
             // and the shared MRCC/GPIO RMW operations are serialized.
-            unsafe { (self.info.disable_clock)() };
+            #[cfg(not(feature = "_mcxn"))]
+            unsafe {
+                (self.info.disable_clock)()
+            };
+            #[cfg(feature = "_mcxn")]
+            unsafe {
+                crate::clocks::periph_helpers::set_cmp_power(self.info.index, false);
+                (self.info.disable_bus)()
+            };
             cortex_m::asm::dsb();
         });
     }
@@ -851,6 +999,7 @@ impl<M: AsyncMode> embedded_hal_async::digital::Wait for Cmp<'_, M> {
 }
 
 /// Implement one comparator from selected-chip metadata.
+#[cfg(not(feature = "_mcxn"))]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_cmp_instance {
@@ -870,6 +1019,50 @@ macro_rules! impl_cmp_instance {
             }
             impl $crate::cmp::Instance for $crate::peripherals::[<CMP $n>] {
                 type Interrupt = $crate::interrupt::typelevel::[<CMP $n>];
+            }
+        }
+    };
+}
+
+/// Implement one comparator from selected-chip metadata. `gated` marks an
+/// instance with a bus clock gate and reset (CMP2).
+#[cfg(feature = "_mcxn")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_cmp_instance {
+    ($n:literal) => {
+        $crate::impl_cmp_instance!(
+            @info $n,
+            $crate::cmp::ungated_bus_enable,
+            $crate::cmp::ungated_bus_disable
+        );
+    };
+    ($n:literal, gated) => {
+        pastey::paste! {
+            $crate::impl_cmp_instance!(
+                @info $n,
+                $crate::cmp::gated_bus_enable::<$crate::peripherals::[<CMP $n>]>,
+                $crate::clocks::disable::<$crate::peripherals::[<CMP $n>]>
+            );
+        }
+    };
+    (@info $n:literal, $enable:expr, $disable:expr) => {
+        pastey::paste! {
+            impl $crate::cmp::SealedInstance for $crate::peripherals::[<CMP $n>] {
+                fn info() -> &'static $crate::cmp::Info {
+                    static INFO: $crate::cmp::Info = $crate::cmp::Info {
+                        regs: $crate::cmp::Registers::[<Cmp $n>]($crate::pac::[<CMP $n>]),
+                        wait_cell: maitake_sync::WaitCell::new(),
+                        index: $n,
+                        enable_bus: $enable,
+                        disable_bus: $disable,
+                        disable_interrupt: $crate::cmp::disable_interrupt::<$crate::peripherals::[<CMP $n>]>,
+                    };
+                    &INFO
+                }
+            }
+            impl $crate::cmp::Instance for $crate::peripherals::[<CMP $n>] {
+                type Interrupt = $crate::interrupt::typelevel::[<HSCMP $n>];
             }
         }
     };

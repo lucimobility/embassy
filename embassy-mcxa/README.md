@@ -110,6 +110,14 @@ to P3_12, among others). The functional clock is FRO12M, FRO_HF, PLL0 or the
 1 MHz clock through the 8-bit `CTIMERnCLKDIV`. Capture is MCXA-only, since
 MCXN routes capture inputs through INPUTMUX.
 
+CMP0 to CMP2 use the MCXA comparator driver, with the threshold DAC, level
+reads, blocking and async edge waits through the `HSCMPn` interrupts, and the
+FRO16K filter. The driver powers the comparator and its DAC through the SPC
+while it exists. Input pin traits are generated from the PAC metadata (CMP0's
+`IN1` is P1_3), and `Opamp::cmp_input` selects an OPAMP's internal output as
+positive input 5. Round-robin scanning, DMA and the output pin are not
+supported.
+
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
 other chip selections. Use the ordinary

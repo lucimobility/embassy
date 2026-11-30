@@ -98,6 +98,7 @@ fn main() {
         generated.push(generate_mcxn_adc_pin_impls());
         generated.push(generate_mcxn_opamp_pin_impls());
         generated.push(generate_ctimer_pin_impls());
+        generated.push(generate_mcxn_cmp_pin_impls());
     }
     generated.extend([generate_dma_requests_enum(), generate_dma_impls()]);
     if !is_mcxn() {
@@ -240,6 +241,7 @@ fn generate_cc_gates() -> TokenStream {
                 || is_numbered(peripheral.name, "VREF")
                 || is_numbered(peripheral.name, "OPAMP")
                 || is_numbered(peripheral.name, "CTIMER")
+                || is_numbered(peripheral.name, "CMP")
                 || is_numbered(peripheral.name, "DMA")
                 || peripheral.name == "OSTIMER0")
         {
@@ -317,7 +319,7 @@ fn generate_instance_calls() -> TokenStream {
         "adc", "cmp", "crc", "dac", "gpio", "trng", "wwdt", "ctimer", "lpi2c", "i3c", "lpuart", "lpspi", "flexspi",
         "can",
     ];
-    const MCXN_REQUIRES_INSTANCE: &[&str] = &["adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp", "ctimer"];
+    const MCXN_REQUIRES_INSTANCE: &[&str] = &["adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp", "ctimer", "cmp"];
     let requires_instance = if is_mcxn() {
         MCXN_REQUIRES_INSTANCE
     } else {
@@ -346,6 +348,14 @@ fn generate_instance_calls() -> TokenStream {
             };
 
             let macro_ident = format_ident!("impl_{peripheral_name}_instance");
+
+            // MCXN's CMP2 has a bus clock gate and reset; CMP0 and CMP1 do not.
+            if is_mcxn() && peripheral_name == "cmp" && peripheral.gate.is_some() {
+                generated.extend(quote! {
+                    crate::#macro_ident!(#arg, gated);
+                });
+                continue;
+            }
 
             generated.extend(quote! {
                 crate::#macro_ident!(#arg);
@@ -553,6 +563,62 @@ fn generate_mcxn_opamp_pin_impls() -> TokenStream {
                     crate::impl_opamp_pin!(#pin_name, #opamp_name, #kind);
                 });
             }
+        }
+    }
+
+    generated
+}
+
+/// MCXN comparator inputs, from the analog signals: `INn` (n = 0 to 3) is
+/// both a positive and a negative input, `IN4P` and `IN4N` are separate pads,
+/// and `IN5N` is negative only; positive input 5 is an OPAMP output (RM Table
+/// 375).
+fn generate_mcxn_cmp_pin_impls() -> TokenStream {
+    let mut generated = TokenStream::new();
+
+    for cmp in METADATA.peripherals.iter().filter(|p| is_numbered(p.name, "CMP")) {
+        let peripheral = format_ident!("{}", cmp.name);
+        for signal in cmp.direct_signals() {
+            let Some(rest) = signal.name.strip_prefix("IN") else {
+                continue;
+            };
+            let (number, positive, negative) = match rest.strip_suffix('P').or(rest.strip_suffix('N')) {
+                Some(number) => (number, rest.ends_with('P'), rest.ends_with('N')),
+                None => (rest, true, true),
+            };
+            let channel: u8 = number.parse().expect("Unexpected comparator input signal");
+            for pin in signal.pins {
+                if !METADATA.pins.iter().any(|p| p.name == pin.pin) {
+                    continue;
+                }
+                let pin_name = format_ident!("{}", pin.pin);
+                let gate = pin_feature_gate(pin.pin);
+                if positive {
+                    generated.extend(quote! {
+                        #gate
+                        crate::impl_cmp_positive_pin!(#pin_name, #peripheral, #channel);
+                    });
+                }
+                if negative {
+                    generated.extend(quote! {
+                        #gate
+                        crate::impl_cmp_negative_pin!(#pin_name, #peripheral, #channel);
+                    });
+                }
+            }
+        }
+    }
+
+    // Positive input 5 of CMPn is OPAMPn's internal output.
+    for opamp in METADATA.peripherals.iter().filter(|p| is_numbered(p.name, "OPAMP")) {
+        let index = &opamp.name["OPAMP".len()..];
+        let cmp = format!("CMP{index}");
+        if METADATA.peripherals.iter().any(|p| p.name == cmp) {
+            let opamp = format_ident!("{}", opamp.name);
+            let cmp = format_ident!("{cmp}");
+            generated.extend(quote! {
+                crate::impl_cmp_opamp_input!(#opamp, #cmp);
+            });
         }
     }
 

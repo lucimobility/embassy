@@ -731,6 +731,32 @@ pub mod periph_helpers {
         })
     }
 
+    /// Power `CMPn` and its DAC in active mode (`SPC ACTIVE_CFG1[SOC_CNTRL]`
+    /// bits `CMPn_EN` and `CMPn_DAC_EN`, RM 37.1.6), or power them down.
+    pub(crate) fn set_cmp_power(index: usize, on: bool) {
+        let bits = (1 << (16 + index)) | (1 << (20 + index));
+        pac::SPC0.active_cfg1().modify(|w| {
+            if on {
+                w.0 |= bits;
+            } else {
+                w.0 &= !bits;
+            }
+        });
+    }
+
+    /// Route the FRO16K to `CMPn`'s filter (`FUNC_CLK_SEL` = 1): `clk_16k[1]`
+    /// for CMP0 and CMP1, `clk_16k[2]` for CMP2 (RM Figure 151). Returns the
+    /// nominal frequency.
+    pub(crate) fn enable_cmp_filter_clock(index: usize) -> Result<u32, ClockError> {
+        let vbat = pac::VBAT0;
+        if !vbat.froctla().read().fro_en() {
+            return Err(ClockError::SourceDisabled);
+        }
+        let output = if index < 2 { 1 << 1 } else { 1 << 2 };
+        vbat.froclke().modify(|w| w.set_clke(w.clke() | output));
+        Ok(16_384)
+    }
+
     /// Number of `LP_FLEXCOMMn` slots tracked for ownership.
     const FLEXCOMM_COUNT: usize = 10;
 

@@ -45,7 +45,7 @@ pub mod cdog;
 pub mod clkout; // TODO: Add dummy driver to metadata
 #[cfg(any(mcxa_mrcc5xx, mcxa_mrcc2xx, feature = "_mcxn"))]
 pub mod clocks;
-#[cfg(mcxa_cmp)]
+#[cfg(any(mcxa_cmp, mcx_n_cmp))]
 pub mod cmp;
 pub mod config;
 #[cfg(mcxa_crc)]

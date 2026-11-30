@@ -441,6 +441,12 @@ impl<'d, T: Instance> Opamp<'d, T> {
         unsafe { AnyAdcPin::unowned(channel, side) }
     }
 
+    /// `OPAMPx_INT` (`Vsw1`) as positive input 5 of the comparator with the
+    /// same index.
+    pub fn cmp_input(&self) -> crate::cmp::OpampInput<'_, T> {
+        crate::cmp::OpampInput::new()
+    }
+
     /// Which positive input is connected (`INPF`).
     pub fn connected_input(&self) -> Input {
         if T::regs().opamp_ctr().read().inpf() {
