@@ -654,6 +654,83 @@ pub mod periph_helpers {
         })
     }
 
+    /// `CTIMERn` functional clock source (`CTIMERCLKSELn`).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[non_exhaustive]
+    pub enum CTimerClockSel {
+        /// The 1 MHz FRO12 output.
+        Clk1m,
+        /// PLL0's output, when the clock profile runs PLL0.
+        Pll0,
+        /// FRO_HF, FIRC's 48 MHz output.
+        FroHf,
+        /// FRO12M.
+        Fro12m,
+    }
+
+    impl CTimerClockSel {
+        fn sel_bits(self) -> u32 {
+            match self {
+                Self::Clk1m => 0,
+                Self::Pll0 => 1,
+                Self::FroHf => 3,
+                Self::Fro12m => 4,
+            }
+        }
+
+        fn freq(self) -> Result<u32, ClockError> {
+            match self {
+                Self::Clk1m => super::with_clocks(|c| c.clk_1m.frequency).ok_or(ClockError::SourceDisabled),
+                Self::Pll0 => super::with_clocks(|c| c.pll0_clk.map(|c| c.frequency))
+                    .flatten()
+                    .ok_or(ClockError::SourceDisabled),
+                Self::FroHf => super::with_clocks(|c| c.pll0_clk.is_some() || c.fro_hf_div.is_some())
+                    .filter(|&running| running)
+                    .map(|_| super::pll::FIRC_48M_HZ)
+                    .ok_or(ClockError::SourceDisabled),
+                Self::Fro12m => Ok(12_000_000),
+            }
+        }
+    }
+
+    /// Select and divide `CTIMERn`'s functional clock, then reset and enable
+    /// the timer. The source and divider are programmed while the timer's
+    /// bus clock is gated.
+    ///
+    /// # Safety
+    ///
+    /// No other driver may be using `CTIMERn`.
+    pub(crate) unsafe fn enable_ctimer<G: Gate>(
+        index: usize,
+        source: CTimerClockSel,
+        div: Div8,
+    ) -> Result<PreEnableParts, ClockError> {
+        let source_hz = source.freq()?;
+        let syscon = pac::SYSCON0;
+        let clksel = syscon.ctimerclksel(index);
+        let clkdiv = syscon.ctimerclkdiv(index);
+
+        unsafe { G::disable()? };
+        clksel.write(|w| w.0 = source.sel_bits());
+        clkdiv.write(|w| {
+            w.set_div(div.into_bits());
+            w.set_halt(true);
+            w.set_reset(true);
+        });
+        clkdiv.write(|w| w.set_div(div.into_bits()));
+        wait(ClockPhase::PeripheralGate, || !clkdiv.read().unstab())?;
+        if clksel.read().0 & 0xf != source.sel_bits() || clkdiv.read().div() != div.into_bits() {
+            return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+        }
+        unsafe { G::initialize()? };
+
+        Ok(PreEnableParts {
+            freq: source_hz / div.into_divisor(),
+            wake_guard: None,
+        })
+    }
+
     /// Number of `LP_FLEXCOMMn` slots tracked for ownership.
     const FLEXCOMM_COUNT: usize = 10;
 

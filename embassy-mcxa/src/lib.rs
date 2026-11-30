@@ -50,7 +50,7 @@ pub mod cmp;
 pub mod config;
 #[cfg(mcxa_crc)]
 pub mod crc;
-#[cfg(mcxa_ctimer)]
+#[cfg(any(mcxa_ctimer, mcx_n_ctimer))]
 pub mod ctimer;
 #[cfg(mcxa_dac)]
 pub mod dac;

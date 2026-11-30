@@ -6,11 +6,18 @@ use core::sync::atomic::AtomicU8;
 use embassy_hal_internal::{Peri, PeripheralType};
 use maitake_sync::WaitCell;
 
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::{CTimerClockSel, CTimerConfig, Div4};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::periph_helpers::{CTimerClockSel, Div8};
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::{ClockError, Gate, PoweredClock, WakeGuard, enable_and_reset};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::{ClockError, Gate, WakeGuard};
 use crate::gpio::GpioPin;
 use crate::{interrupt, pac};
 
+#[cfg(not(feature = "_mcxn"))]
 pub mod capture;
 pub mod pwm;
 
@@ -56,19 +63,33 @@ pub enum Error {
 #[non_exhaustive]
 pub struct Config {
     /// Powered clock configuration
+    #[cfg(not(feature = "_mcxn"))]
     pub power: PoweredClock,
     /// CTimer clock source
     pub source: CTimerClockSel,
     /// CTimer pre-divider
+    #[cfg(not(feature = "_mcxn"))]
     pub div: Div4,
+    /// CTimer pre-divider (`CTIMERnCLKDIV`)
+    #[cfg(feature = "_mcxn")]
+    pub div: Div8,
 }
 
 impl Default for Config {
+    #[cfg(not(feature = "_mcxn"))]
     fn default() -> Self {
         Self {
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
             source: CTimerClockSel::FroLfDiv,
             div: const { Div4::no_div() },
+        }
+    }
+
+    #[cfg(feature = "_mcxn")]
+    fn default() -> Self {
+        Self {
+            source: CTimerClockSel::Fro12m,
+            div: const { Div8::no_div() },
         }
     }
 }
@@ -84,15 +105,7 @@ pub struct CTimer<'d> {
 impl<'d> CTimer<'d> {
     /// Create a new instance of the CTimer core cdriver.
     pub fn new<T: Instance>(_peri: Peri<'d, T>, config: Config) -> Result<Self, Error> {
-        // Enable clocks
-        let conf = CTimerConfig {
-            power: config.power,
-            source: config.source,
-            div: config.div,
-            instance: T::CLOCK_INSTANCE,
-        };
-
-        let parts = unsafe { enable_and_reset::<T>(&conf).map_err(Error::ClockSetup)? };
+        let parts = enable_clock::<T>(&config)?;
 
         let inst = Self {
             _freq: parts.freq,
@@ -104,6 +117,37 @@ impl<'d> CTimer<'d> {
     }
 }
 
+#[cfg(not(feature = "_mcxn"))]
+fn enable_clock<T: Instance>(config: &Config) -> Result<crate::clocks::periph_helpers::PreEnableParts, Error> {
+    let conf = CTimerConfig {
+        power: config.power,
+        source: config.source,
+        div: config.div,
+        instance: T::CLOCK_INSTANCE,
+    };
+    // SAFETY: the caller holds the `Peri<T>` exclusively.
+    unsafe { enable_and_reset::<T>(&conf) }.map_err(Error::ClockSetup)
+}
+
+#[cfg(feature = "_mcxn")]
+fn enable_clock<T: Instance>(config: &Config) -> Result<crate::clocks::periph_helpers::PreEnableParts, Error> {
+    // SAFETY: the caller holds the `Peri<T>` exclusively.
+    unsafe { crate::clocks::periph_helpers::enable_ctimer::<T>(T::INDEX, config.source, config.div) }
+        .map_err(Error::ClockSetup)
+}
+
+#[cfg(not(feature = "_mcxn"))]
+pub(crate) trait InstanceGate: Gate<MrccPeriphConfig = CTimerConfig> {}
+#[cfg(not(feature = "_mcxn"))]
+impl<T: Gate<MrccPeriphConfig = CTimerConfig>> InstanceGate for T {}
+#[cfg(feature = "_mcxn")]
+pub(crate) trait InstanceGate: Gate {}
+#[cfg(feature = "_mcxn")]
+impl<T: Gate> InstanceGate for T {}
+
+// The wait cells, interrupt flags and interrupt counters serve capture,
+// which MCXN does not build: its capture inputs route through INPUTMUX.
+#[cfg_attr(feature = "_mcxn", allow(dead_code))]
 pub(crate) struct Info {
     pub(crate) regs: pac::ctimer::Ctimer,
     pub(crate) wait_cells: [WaitCell; 4],
@@ -116,12 +160,14 @@ impl Info {
         self.regs
     }
 
+    #[cfg_attr(feature = "_mcxn", allow(dead_code))]
     #[inline(always)]
     fn wait_cell(&self, channel: Channel) -> &WaitCell {
         let index: usize = channel.into();
         &self.wait_cells[index]
     }
 
+    #[cfg_attr(feature = "_mcxn", allow(dead_code))]
     #[inline(always)]
     fn irq_flags(&self) -> &AtomicU8 {
         &self.irq_flags
@@ -130,12 +176,18 @@ impl Info {
 
 unsafe impl Sync for Info {}
 
-pub(crate) trait SealedInstance: Gate<MrccPeriphConfig = CTimerConfig> {
+#[cfg_attr(feature = "_mcxn", allow(dead_code))]
+pub(crate) trait SealedInstance: InstanceGate {
     fn info() -> &'static Info;
     #[cfg(mcxa_aoi)]
     const NUMBER: usize;
 
+    /// The instance number, `n` in `CTIMERn`.
+    #[cfg(feature = "_mcxn")]
+    const INDEX: usize;
+
     /// Clock instance
+    #[cfg(not(feature = "_mcxn"))]
     const CLOCK_INSTANCE: crate::clocks::periph_helpers::CTimerInstance;
     const PERF_INT_INCR: fn();
     const PERF_INT_WAKE_INCR: fn();
@@ -165,6 +217,9 @@ macro_rules! impl_ctimer_instance {
                     &INFO
                 }
 
+                #[cfg(feature = "_mcxn")]
+                const INDEX: usize = $n;
+                #[cfg(not(feature = "_mcxn"))]
                 const CLOCK_INSTANCE: $crate::clocks::periph_helpers::CTimerInstance =
                     $crate::clocks::periph_helpers::CTimerInstance::[<CTimer $n>];
                     const PERF_INT_INCR: fn() = $crate::perf_counters::[<incr_interrupt_ctimer $n>];
@@ -264,7 +319,7 @@ macro_rules! impl_ctimer_input_pin {
                 self.set_pull($crate::gpio::Pull::Disabled);
                 self.set_slew_rate($crate::gpio::SlewRate::Fast.into());
                 self.set_drive_strength($crate::gpio::DriveStrength::Double.into());
-                self.set_function($crate::pac::port::Mux::$fn);
+                self.set_function($crate::gpio::Mux::$fn);
                 self.set_enable_input_buffer(true);
             }
         }
@@ -282,9 +337,17 @@ macro_rules! impl_ctimer_output_pin {
             fn mux(&self) {
                 use $crate::gpio::SealedPin;
                 self.set_pull($crate::gpio::Pull::Disabled);
-                self.set_slew_rate($crate::gpio::SlewRate::Fast.into());
-                self.set_drive_strength($crate::gpio::DriveStrength::Normal.into());
-                self.set_function($crate::pac::port::Mux::$fn);
+                #[cfg(not(feature = "_mcxn"))]
+                {
+                    self.set_slew_rate($crate::gpio::SlewRate::Fast.into());
+                    self.set_drive_strength($crate::gpio::DriveStrength::Normal.into());
+                }
+                #[cfg(feature = "_mcxn")]
+                {
+                    self.set_slew_rate($crate::gpio::SlewRate::Fast);
+                    self.set_drive_strength($crate::gpio::DriveStrength::Normal);
+                }
+                self.set_function($crate::gpio::Mux::$fn);
                 self.set_enable_input_buffer(false);
             }
         }

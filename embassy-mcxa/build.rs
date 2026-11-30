@@ -97,6 +97,7 @@ fn main() {
         generated.push(generate_mcxn_gpio_clock_enable());
         generated.push(generate_mcxn_adc_pin_impls());
         generated.push(generate_mcxn_opamp_pin_impls());
+        generated.push(generate_ctimer_pin_impls());
     }
     generated.extend([generate_dma_requests_enum(), generate_dma_impls()]);
     if !is_mcxn() {
@@ -176,12 +177,7 @@ fn generate_peripherals_call() -> TokenStream {
     }
 
     // Add CTIMER channels
-    for ctimer_num in METADATA
-        .peripherals
-        .iter()
-        .filter(|_| !is_mcxn())
-        .filter_map(|p| prefix_num(p.name, "CTIMER"))
-    {
+    for ctimer_num in METADATA.peripherals.iter().filter_map(|p| prefix_num(p.name, "CTIMER")) {
         for num in 0..4 {
             singletons.push(Singleton::just_name(format!("CTIMER{ctimer_num}_CH{num}")));
         }
@@ -243,6 +239,7 @@ fn generate_cc_gates() -> TokenStream {
                 || is_numbered(peripheral.name, "ADC")
                 || is_numbered(peripheral.name, "VREF")
                 || is_numbered(peripheral.name, "OPAMP")
+                || is_numbered(peripheral.name, "CTIMER")
                 || is_numbered(peripheral.name, "DMA")
                 || peripheral.name == "OSTIMER0")
         {
@@ -320,7 +317,7 @@ fn generate_instance_calls() -> TokenStream {
         "adc", "cmp", "crc", "dac", "gpio", "trng", "wwdt", "ctimer", "lpi2c", "i3c", "lpuart", "lpspi", "flexspi",
         "can",
     ];
-    const MCXN_REQUIRES_INSTANCE: &[&str] = &["adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp"];
+    const MCXN_REQUIRES_INSTANCE: &[&str] = &["adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp", "ctimer"];
     let requires_instance = if is_mcxn() {
         MCXN_REQUIRES_INSTANCE
     } else {

@@ -104,6 +104,12 @@ buffer's DAC, `VDD_ANA/2`, VREFO and 0.52 V inputs. `Opamp` hands out
 have no pin tokens. Trigger mode, which switches between the two positive
 inputs, is not supported.
 
+CTIMER0 to CTIMER4 use the MCXA CTIMER driver for PWM, with match pin traits
+generated from the PAC metadata (CTIMER1's CT1_MAT0 to CT1_MAT2 are on P3_10
+to P3_12, among others). The functional clock is FRO12M, FRO_HF, PLL0 or the
+1 MHz clock through the 8-bit `CTIMERnCLKDIV`. Capture is MCXA-only, since
+MCXN routes capture inputs through INPUTMUX.
+
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
 other chip selections. Use the ordinary
