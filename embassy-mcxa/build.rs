@@ -101,6 +101,7 @@ fn main() {
         generated.push(generate_mcxn_cmp_pin_impls());
         generated.push(generate_mcxn_rtc_clkout_pin_impls());
         generated.push(generate_flexcan_pin_impls());
+        generated.push(generate_flexspi_pin_impls());
     }
     generated.extend([generate_dma_requests_enum(), generate_dma_impls()]);
     if !is_mcxn() {
@@ -247,6 +248,7 @@ fn generate_cc_gates() -> TokenStream {
                 || is_numbered(peripheral.name, "RTC")
                 || is_numbered(peripheral.name, "WWDT")
                 || is_numbered(peripheral.name, "CAN")
+                || is_numbered(peripheral.name, "FLEXSPI")
                 || is_numbered(peripheral.name, "DMA")
                 || peripheral.name == "OSTIMER0")
         {
@@ -331,7 +333,7 @@ fn generate_instance_calls() -> TokenStream {
         "can",
     ];
     const MCXN_REQUIRES_INSTANCE: &[&str] = &[
-        "adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp", "ctimer", "cmp", "wwdt", "can",
+        "adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp", "ctimer", "cmp", "wwdt", "can", "flexspi",
     ];
     let requires_instance = if is_mcxn() {
         MCXN_REQUIRES_INSTANCE
@@ -808,11 +810,12 @@ fn generate_flexspi_pin_impls() -> TokenStream {
 
             for pin in signal.pins {
                 let pin_name = format_ident!("{}", pin.pin);
+                let mux = format_ident!("Mux{}", pin.alt);
                 let feature_gate = pin_feature_gate(pin.pin);
 
                 generated.extend(quote! {
                     #feature_gate
-                    crate::impl_flexspi_pin!(#pin_name, #flexspi_name, #port, #signal_name);
+                    crate::impl_flexspi_pin!(#pin_name, #flexspi_name, #port, #signal_name, #mux);
                 });
             }
         }

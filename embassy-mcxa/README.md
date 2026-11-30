@@ -142,6 +142,13 @@ report the bus state, and bus-off recovery is automatic. With
 `FlexCanConfig::fd` the controller runs ISO CAN FD with seven 64-byte transmit
 buffers, frames of up to 64 bytes and the bit rate switch.
 
+FlexSPI0 uses the FlexSPI NOR driver, clocked from PLL0 or FRO_HF through the
+3-bit `FLEXSPICLKDIV`, on port A or port B, with pin traits generated from the
+PAC metadata (ALT8). The four flash devices (A1, A2, B1, B2) share one serial
+address space; the driver gives the selected device all of it, so commands for
+a port-B flash address it from 0. MCXN's octal data lines have pin traits, but
+the driver uses at most four.
+
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
 other chip selections. Use the ordinary

@@ -957,6 +957,68 @@ pub mod periph_helpers {
         })
     }
 
+    #[cfg(mcx_n_flexspi)]
+    /// FlexSPI functional clock source (`FLEXSPICLKSEL`, RM 33.3.8).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[non_exhaustive]
+    pub enum FlexspiClockSel {
+        /// PLL0's output, when the clock profile runs PLL0.
+        Pll0,
+        /// FRO_HF, FIRC's 48 MHz output.
+        FroHf,
+    }
+
+    #[cfg(mcx_n_flexspi)]
+    /// Select and divide FlexSPI's functional clock, then reset and enable
+    /// it. `div` divides by 1 to 8 (`FLEXSPICLKDIV[DIV]` is three bits).
+    ///
+    /// # Safety
+    ///
+    /// No other driver may be using the FlexSPI.
+    pub(crate) unsafe fn enable_flexspi<G: Gate>(
+        source: FlexspiClockSel,
+        div: Div8,
+    ) -> Result<PreEnableParts, ClockError> {
+        if div.into_bits() > 7 {
+            return Err(ClockError::InvalidConfig);
+        }
+        let (sel, source_hz) = match source {
+            FlexspiClockSel::Pll0 => (
+                1,
+                super::with_clocks(|c| c.pll0_clk.map(|c| c.frequency))
+                    .flatten()
+                    .ok_or(ClockError::SourceDisabled)?,
+            ),
+            FlexspiClockSel::FroHf => (
+                3,
+                super::with_clocks(|c| c.pll0_clk.is_some() || c.fro_hf_div.is_some())
+                    .filter(|&running| running)
+                    .map(|_| super::pll::FIRC_48M_HZ)
+                    .ok_or(ClockError::SourceDisabled)?,
+            ),
+        };
+        let syscon = pac::SYSCON0;
+        let clkdiv = syscon.flex_spiclkdiv();
+        unsafe { G::disable()? };
+        syscon.flex_spiclksel().write(|w| w.0 = sel);
+        clkdiv.write(|w| {
+            w.set_div(div.into_bits());
+            w.set_halt(true);
+            w.set_reset(true);
+        });
+        clkdiv.write(|w| w.set_div(div.into_bits()));
+        wait(ClockPhase::PeripheralGate, || !clkdiv.read().unstab())?;
+        if syscon.flex_spiclksel().read().0 & 0xf != sel || clkdiv.read().div() != div.into_bits() {
+            return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+        }
+        unsafe { G::initialize()? };
+        Ok(PreEnableParts {
+            freq: source_hz / div.into_divisor(),
+            wake_guard: None,
+        })
+    }
+
     /// `CANn` functional clock source (`FLEXCANnCLKSEL`, RM 33.3.24).
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]

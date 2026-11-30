@@ -21,8 +21,14 @@ use embassy_futures::yield_now;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
 
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::{Div4, FlexspiClockSel, FlexspiConfig as FlexspiClockConfig};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::periph_helpers::{Div8, FlexspiClockSel};
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::{ClockError, PoweredClock, WakeGuard, enable_and_reset};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::{ClockError, WakeGuard};
 use crate::dma::{Channel, DmaChannel, TransferOptions};
 use crate::gpio::{DriveStrength, GpioPin, Pull, SlewRate};
 use crate::interrupt::typelevel::{Handler, Interrupt};
@@ -271,8 +277,22 @@ impl Info {
 pub mod sealed {
     pub trait Sealed<P> {}
 
-    pub trait Instance: crate::clocks::Gate<MrccPeriphConfig = crate::clocks::periph_helpers::FlexspiConfig> {
+    #[cfg(not(feature = "_mcxn"))]
+    pub trait InstanceGate:
+        crate::clocks::Gate<MrccPeriphConfig = crate::clocks::periph_helpers::FlexspiConfig>
+    {
+    }
+    #[cfg(not(feature = "_mcxn"))]
+    impl<T: crate::clocks::Gate<MrccPeriphConfig = crate::clocks::periph_helpers::FlexspiConfig>> InstanceGate for T {}
+    #[cfg(feature = "_mcxn")]
+    #[allow(private_bounds)]
+    pub trait InstanceGate: crate::clocks::Gate {}
+    #[cfg(feature = "_mcxn")]
+    impl<T: crate::clocks::Gate> InstanceGate for T {}
+
+    pub trait Instance: InstanceGate {
         fn info() -> &'static super::Info;
+        #[cfg(not(feature = "_mcxn"))]
         const CLOCK_INSTANCE: crate::clocks::periph_helpers::FlexspiInstance;
         const TX_DMA_REQUEST: crate::dma::DmaRequest;
         const RX_DMA_REQUEST: crate::dma::DmaRequest;
@@ -345,6 +365,7 @@ macro_rules! impl_flexspi_instance {
                     &INFO
                 }
 
+                #[cfg(not(feature = "_mcxn"))]
                 const CLOCK_INSTANCE: $crate::clocks::periph_helpers::FlexspiInstance =
                     $crate::clocks::periph_helpers::FlexspiInstance::[<Flexspi $n>];
                 const TX_DMA_REQUEST: $crate::dma::DmaRequest =
@@ -375,11 +396,22 @@ impl Port for A {}
 impl Port for B {}
 
 pub trait Pin<T: Instance, P: Port>: GpioPin + sealed::Sealed<P> + PeripheralType {
+    /// The pad's FlexSPI function (ALT9 on MCXA, ALT8 on MCXN).
+    const MUX: crate::gpio::Mux;
+
     fn mux(&self) {
         self.set_pull(Pull::Disabled);
-        self.set_slew_rate(SlewRate::Fast.into());
-        self.set_drive_strength(DriveStrength::Double.into());
-        self.set_function(crate::pac::port::Mux::Mux9);
+        #[cfg(not(feature = "_mcxn"))]
+        {
+            self.set_slew_rate(SlewRate::Fast.into());
+            self.set_drive_strength(DriveStrength::Double.into());
+        }
+        #[cfg(feature = "_mcxn")]
+        {
+            self.set_slew_rate(SlewRate::Fast);
+            self.set_drive_strength(DriveStrength::Double);
+        }
+        self.set_function(Self::MUX);
         self.set_enable_input_buffer(true);
     }
 }
@@ -388,6 +420,14 @@ pub trait Data0Pin<T: Instance, P: Port>: Pin<T, P> {}
 pub trait Data1Pin<T: Instance, P: Port>: Pin<T, P> {}
 pub trait Data2Pin<T: Instance, P: Port>: Pin<T, P> {}
 pub trait Data3Pin<T: Instance, P: Port>: Pin<T, P> {}
+/// Data line 4 of an octal port (MCXN). The driver uses at most four lines.
+pub trait Data4Pin<T: Instance, P: Port>: Pin<T, P> {}
+/// Data line 5 of an octal port (MCXN).
+pub trait Data5Pin<T: Instance, P: Port>: Pin<T, P> {}
+/// Data line 6 of an octal port (MCXN).
+pub trait Data6Pin<T: Instance, P: Port>: Pin<T, P> {}
+/// Data line 7 of an octal port (MCXN).
+pub trait Data7Pin<T: Instance, P: Port>: Pin<T, P> {}
 pub trait DqsPin<T: Instance, P: Port>: Pin<T, P> {}
 pub trait SclkPin<T: Instance, P: Port>: Pin<T, P> {}
 pub trait Ss0Pin<T: Instance, P: Port>: Pin<T, P> {}
@@ -402,10 +442,12 @@ pub trait SsPin<T: Instance, P: Port>: Pin<T, P> {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_flexspi_pin {
-    ($pin:ident, $peri:ident, $port:ident, $signal: ident) => {
+    ($pin:ident, $peri:ident, $port:ident, $signal: ident, $mux:ident) => {
         pastey::paste! {
             impl $crate::flexspi::sealed::Sealed<$crate::flexspi::$port> for $crate::peripherals::$pin {}
-            impl $crate::flexspi::Pin<$crate::peripherals::$peri, $crate::flexspi::$port> for $crate::peripherals::$pin {}
+            impl $crate::flexspi::Pin<$crate::peripherals::$peri, $crate::flexspi::$port> for $crate::peripherals::$pin {
+                const MUX: $crate::gpio::Mux = $crate::gpio::Mux::$mux;
+            }
             impl $crate::flexspi::[<$signal Pin>]<$crate::peripherals::$peri, $crate::flexspi::$port> for $crate::peripherals::$pin {}
             $crate::impl_flexspi_cs_pin!($pin, $peri, $signal, $port);
         }
@@ -422,12 +464,12 @@ macro_rules! impl_flexspi_cs_pin {
     };
     ($pin:ident, $peri:ident, Ss0, B) => {
         impl $crate::flexspi::SsPin<$crate::peripherals::$peri, $crate::flexspi::B> for $crate::peripherals::$pin {
-            const CHIP_INDEX: u8 = 1;
+            const CHIP_INDEX: u8 = 2;
         }
     };
     ($pin:ident, $peri:ident, Ss1, A) => {
         impl $crate::flexspi::SsPin<$crate::peripherals::$peri, $crate::flexspi::A> for $crate::peripherals::$pin {
-            const CHIP_INDEX: u8 = 2;
+            const CHIP_INDEX: u8 = 1;
         }
     };
     ($pin:ident, $peri:ident, Ss1, B) => {
@@ -440,17 +482,26 @@ macro_rules! impl_flexspi_cs_pin {
 
 #[derive(Clone, Copy)]
 pub struct ClockConfig {
+    #[cfg(not(feature = "_mcxn"))]
     pub power: PoweredClock,
     pub source: FlexspiClockSel,
+    #[cfg(not(feature = "_mcxn"))]
     pub div: Div4,
+    /// `FLEXSPICLKDIV`, 1 to 8.
+    #[cfg(feature = "_mcxn")]
+    pub div: Div8,
 }
 
 impl Default for ClockConfig {
     fn default() -> Self {
         Self {
+            #[cfg(not(feature = "_mcxn"))]
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
             source: FlexspiClockSel::FroHf,
+            #[cfg(not(feature = "_mcxn"))]
             div: Div4::from_divisor(4).unwrap(),
+            #[cfg(feature = "_mcxn")]
+            div: Div8::from_divisor(4).unwrap(),
         }
     }
 }
@@ -621,13 +672,22 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
             return Err(SetupError::InvalidPageSize);
         }
 
-        let clock_cfg = FlexspiClockConfig {
-            power: clock.power,
-            source: clock.source,
-            div: clock.div,
-            instance: T::CLOCK_INSTANCE,
+        #[cfg(not(feature = "_mcxn"))]
+        let parts = {
+            let clock_cfg = FlexspiClockConfig {
+                power: clock.power,
+                source: clock.source,
+                div: clock.div,
+                instance: T::CLOCK_INSTANCE,
+            };
+            unsafe { enable_and_reset::<T>(&clock_cfg).map_err(SetupError::ClockSetup)? }
         };
-        let parts = unsafe { enable_and_reset::<T>(&clock_cfg).map_err(SetupError::ClockSetup)? };
+        // SAFETY: the `Peri<T>` token gives exclusive ownership.
+        #[cfg(feature = "_mcxn")]
+        let parts = unsafe {
+            crate::clocks::periph_helpers::enable_flexspi::<T>(clock.source, clock.div)
+                .map_err(SetupError::ClockSetup)?
+        };
 
         if chip_index != 0 {
             #[cfg(feature = "defmt")]
@@ -719,12 +779,21 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
             r.set_priority(0);
             r.set_prefetchen(true);
         });
-        self.info
-            .regs
-            .flshcr0(self.chip_index as usize)
-            .write(|r: &mut Flshcr0| {
-                r.set_flshsz(self.flash.flash_size_kbytes);
-            });
+        // The four devices (A1, A2, B1, B2: FLSHCR0[0..4]) share one serial
+        // address space, allocated in that order by FLSHCR0[FLSHSZ], which
+        // resets to 64 MB for each. Give the other devices no space, so this
+        // device starts at serial address 0.
+        for index in 0..4 {
+            let size = if index == self.chip_index as usize {
+                self.flash.flash_size_kbytes
+            } else {
+                0
+            };
+            self.info
+                .regs
+                .flshcr0(index)
+                .write(|r: &mut Flshcr0| r.set_flshsz(size));
+        }
         self.info
             .regs
             .flshcr1(self.chip_index as usize)
@@ -755,6 +824,7 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
             });
         self.info.regs.flshcr4().write(|r: &mut Flshcr4| {
             r.set_wmopt1(false);
+            #[cfg(not(feature = "_mcxn"))]
             r.set_wmopt2b(false);
             r.set_wmena(false);
             r.set_wmenb(false);

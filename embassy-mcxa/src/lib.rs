@@ -64,7 +64,7 @@ pub mod erm;
 pub mod executor;
 #[cfg(any(mcxa_can, mcx_n_can))]
 pub mod flexcan;
-#[cfg(mcxa_flexspi)]
+#[cfg(any(mcxa_flexspi, mcx_n_flexspi))]
 pub mod flexspi;
 #[cfg(mcxa_freqme)]
 pub mod freqme;
