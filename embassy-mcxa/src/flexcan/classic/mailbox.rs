@@ -1,8 +1,9 @@
-//! This module models the FlexCAN mailbox for Classic CAN (not FD).
+//! This module models the FlexCAN mailbox, for Classic CAN and CAN FD.
 //!
 //! TX/outgoing messages are handled in the FlexCAN message buffer, which uses the memory area 80h - 27Fh. This memory area is 512 bytes in total.
 //! Each message consists of the CS Register (4 bytes), the Id Register (4 bytes), and the 8-byte message payload. So, each message buffer is 16 bytes in total.
 //! This means that the message buffer can hold a total of 512 / 16 = 32 messages.
+//! In CAN FD mode the buffers hold 64-byte payloads (`FDCTRL[MBDSR0]`), 72 bytes each, so the area holds 7.
 //! Note: For context regarding the above section, see page 1545 of the datasheet: Document Identifier=MCXAP144M240F61RM, Rev. 2, 2025-11-17, Section 38.6.3 - Message buffer structure.
 //!
 //! RX/incoming messages are handled by the chip's Enhanced RX FIFO.
@@ -13,12 +14,22 @@
 use nxp_pac::can as pac;
 
 /// The "raw" data structure of a FlexCAN message described in the datasheet.
-/// For Classic CAN, this is the CS Register (4 bytes), the Id Register (4 bytes), and the 8-byte message payload.
+/// This is the CS Register (4 bytes), the Id Register (4 bytes), and the payload: 8 bytes for Classic CAN, up to 64 for CAN FD.
 /// This structure is used for both TX and RX messages. As mentioned, TX messages live in the FlexCAN message buffer, while RX messages live in the Enhanced RX FIFO.
 struct Message {
     pub cs: pac::MbbCs,
     pub id: pac::MbbId,
-    pub payload: [u8; 8],
+    pub payload: [u8; 64],
+}
+
+/// The payload length in bytes for a frame's CS word: the DLC code, decoded
+/// for FD frames (EDL).
+pub(in crate::flexcan) fn payload_len(cs: pac::MbbCs) -> usize {
+    if cs.edl() {
+        crate::flexcan::classic::frame::FD_LENGTHS[cs.dlc() as usize]
+    } else {
+        (cs.dlc() as usize).min(8)
+    }
 }
 
 /// Possible errors that may occur during mailbox operations.
@@ -49,15 +60,29 @@ pub(in crate::flexcan) mod tx {
         /// * `message` - The TxMessage to write.
         /// * `n` - The message buffer element to write (0 through 31).
         pub fn write(info: &Info, message: &TxMessage, n: usize) {
+            let regs = info.control.regs();
+            if info.fd() {
+                // 72-byte buffers: CS, ID, then 16 payload words.
+                let len = crate::flexcan::classic::mailbox::payload_len(message.inner.cs);
+                let words = regs.mb_64b_cs(n).as_ptr().cast::<u32>();
+                for (i, chunk) in message.inner.payload[..len.div_ceil(4) * 4].chunks(4).enumerate() {
+                    let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    // SAFETY: payload word `i` of 64-byte message buffer `n`
+                    // (offset 8 + 4i within its 72 bytes).
+                    unsafe { words.add(2 + i).write_volatile(word) };
+                }
+                regs.mb_64b_id(n).write(|w| w.0 = message.inner.id.0);
+                regs.mb_64b_cs(n).write(|w| w.0 = message.inner.cs.0); // CS last: CODE starts the transmission
+                return;
+            }
             // Write in the payload
-            let [b0, b1, b2, b3, b4, b5, b6, b7] = message.inner.payload;
-            let word0 = u32::from_be_bytes([b0, b1, b2, b3]);
-            let word1 = u32::from_be_bytes([b4, b5, b6, b7]);
-            info.control.regs().word0(n).write(|w| *w = word0);
-            info.control.regs().word1(n).write(|w| *w = word1);
-
-            info.control.regs().id(n).write(|w| w.0 = message.inner.id.0);
-            info.control.regs().cs(n).write(|w| w.0 = message.inner.cs.0); // Need to write in CS last because this is when we update CODE (which could trigger a TX dispatch)
+            let p = &message.inner.payload;
+            let word0 = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+            let word1 = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+            regs.word0(n).write(|w| *w = word0);
+            regs.word1(n).write(|w| *w = word1);
+            regs.id(n).write(|w| w.0 = message.inner.id.0);
+            regs.cs(n).write(|w| w.0 = message.inner.cs.0); // Need to write in CS last because this is when we update CODE (which could trigger a TX dispatch)
         }
 
         /// Reads one of the 32 message buffers into a `TxMessage`.
@@ -65,15 +90,26 @@ pub(in crate::flexcan) mod tx {
         /// * `n` - The message buffer element to read (0 through 31).
         #[allow(dead_code)]
         pub fn read(info: &Info, n: usize) -> TxMessage {
-            let cs = info.control.regs().cs(n).read();
-            let id = info.control.regs().id(n).read();
+            let regs = info.control.regs();
+            let mut payload = [0u8; 64];
+            if info.fd() {
+                let cs = regs.mb_64b_cs(n).read();
+                let id = regs.mb_64b_id(n).read();
+                let words = regs.mb_64b_cs(n).as_ptr().cast::<u32>();
+                for (i, chunk) in payload.chunks_mut(4).enumerate() {
+                    // SAFETY: payload word `i` of 64-byte message buffer `n`.
+                    chunk.copy_from_slice(&unsafe { words.add(2 + i).read_volatile() }.to_be_bytes());
+                }
+                return TxMessage {
+                    inner: Message { cs, id, payload },
+                };
+            }
+            let cs = regs.cs(n).read();
+            let id = regs.id(n).read();
 
             // Read out the payload
-            let word0 = info.control.regs().word0(n).read();
-            let word1 = info.control.regs().word1(n).read();
-            let [b0, b1, b2, b3] = word0.to_be_bytes();
-            let [b4, b5, b6, b7] = word1.to_be_bytes();
-            let payload = [b0, b1, b2, b3, b4, b5, b6, b7];
+            payload[..4].copy_from_slice(&regs.word0(n).read().to_be_bytes());
+            payload[4..8].copy_from_slice(&regs.word1(n).read().to_be_bytes());
 
             TxMessage {
                 inner: Message { cs, id, payload },
@@ -84,7 +120,11 @@ pub(in crate::flexcan) mod tx {
         /// * `info` - The type-erased instance handle.
         /// * `n` - The buffer to reset (0 through 31).
         pub fn set_inactive(info: &Info, n: usize) {
-            info.control.regs().cs(n).write(|w| w.set_code(TxCode::INACTIVE));
+            if info.fd() {
+                info.control.regs().mb_64b_cs(n).write(|w| w.set_code(TxCode::INACTIVE));
+            } else {
+                info.control.regs().cs(n).write(|w| w.set_code(TxCode::INACTIVE));
+            }
         }
     }
 
@@ -123,21 +163,19 @@ pub(in crate::flexcan) mod tx {
         }
 
         // Initialize tx_available so all bits are set, indicating that all 32 message buffers are available for use.
-        const TX_AVAILABLE_INIT: u32 = 0xFFFF_FFFF;
-        info.tx_available.store(TX_AVAILABLE_INIT, Ordering::SeqCst);
+        info.tx_available.store(info.tx_all(), Ordering::SeqCst);
 
         // Initialize tx_remote so all bits are cleared, indicating that no message buffers were last used to send REMOTE frames (which is true because we just initialized and haven't sent ~any~ messages in this session yet).
         const TX_REMOTE_INIT: u32 = 0x0000_0000;
         info.tx_remote.store(TX_REMOTE_INIT, Ordering::SeqCst);
 
         // Set all 32 TX message buffers to INACTIVE
-        for i in 0..32 {
+        for i in 0..info.mb_count() {
             buffer::set_inactive(info, i);
         }
 
         // Re-enable interrupts. Set all 32 IMASK1 bits, since we want all 32 message buffers to have an interrupt in IFLAG1
-        const IMASK1_INIT: u32 = 0xFFFF_FFFF;
-        info.control.regs().imask1().write(|w| w.0 = IMASK1_INIT);
+        info.control.regs().imask1().write(|w| w.0 = info.tx_all());
 
         Ok(())
     }
@@ -212,9 +250,14 @@ pub(in crate::flexcan) mod tx {
                 },
             };
 
-            message.inner.cs.set_edl(false);
+            message.inner.cs.set_edl(frame.fd);
+            message.inner.cs.set_brs(frame.fd && frame.brs);
             message.inner.cs.set_rtr(frame.is_remote_frame());
-            message.inner.cs.set_dlc(frame.dlc() as u8);
+            message.inner.cs.set_dlc(if frame.fd {
+                crate::flexcan::classic::frame::fd_dlc(frame.length).unwrap_or(15)
+            } else {
+                frame.dlc() as u8
+            });
 
             match frame.id() {
                 Id::Standard(sid) => {
@@ -330,20 +373,27 @@ pub(in crate::flexcan) mod rx {
                 return None;
             }
 
+            // The receive time is taken when the frame leaves the FIFO: in the
+            // interrupt handler in async mode, at the poll in blocking mode.
+            let timestamp = embassy_time::Instant::now();
             let cs = info.control.regs().erfifo_cs().read();
             let id = info.control.regs().erfifo_id().read();
-            let len = (cs.dlc() as usize).min(8);
+            let len = crate::flexcan::classic::mailbox::payload_len(cs);
 
             /// This const is the maximum number of words we may need to read in this function.
             /// This is defined as the number of words for MAX_PAYLOAD, plus one extra word for ID_HIT.
-            /// For Classic CAN, where MAX_PAYLOAD = 8 bytes, MAX_WORDS will equal 3 (first two for payload data, and the last one for ID_HIT)
-            const MAX_WORDS: usize = const { to_words(8) + 1 }; // 3
+            /// For a 64-byte FD payload, MAX_WORDS is 17 (16 payload words, then the one holding ID_HIT).
+            const MAX_WORDS: usize = const { to_words(64) + 1 }; // 17
 
             // Read the FIFO words
             let mut words = [0u32; MAX_WORDS];
             let last_word_index = to_words(len); // The index of the last word for this specific `len`. The word at this index will contain ID_HIT.
             for (i, word) in words.iter_mut().enumerate().take(last_word_index + 1) {
-                *word = info.control.regs().erfifo_data(i).read();
+                // The element is 2000h-204Bh: 16 payload words, then the word
+                // holding ID_HIT, one past the modelled ERFIFO_DATA array.
+                let base = info.control.regs().erfifo_data(0).as_ptr().cast::<u32>();
+                // SAFETY: word `i` (at most 16) of the enhanced RX FIFO output.
+                *word = unsafe { base.add(i).read_volatile() };
             }
 
             // At this point we've read all the FIFO data we need, so flag the FIFO to start re-filling.
@@ -355,7 +405,7 @@ pub(in crate::flexcan) mod rx {
             let _id_hit = words[last_word_index] & SEVEN_BITS; // not actually using id_hit for anything yet, but this logic is here in case someone wants to use it for something later
 
             // Build payload
-            let mut payload = [0u8; 8];
+            let mut payload = [0u8; 64];
             let mut copied = 0;
             while copied < len {
                 let n = (len - copied).min(4);
@@ -365,6 +415,7 @@ pub(in crate::flexcan) mod rx {
 
             Some(RxMessage {
                 inner: Message { cs, id, payload },
+                timestamp,
             })
         }
     }
@@ -376,6 +427,7 @@ pub(in crate::flexcan) mod rx {
     /// inside `Message` has different meanings depending on TX or RX.
     pub(in crate::flexcan) struct RxMessage {
         inner: Message,
+        timestamp: embassy_time::Instant,
     }
 
     /// Possible errors that can occur when trying to convert
@@ -416,13 +468,16 @@ pub(in crate::flexcan) mod rx {
                 Id::Standard(StandardId::new(message.inner.id.std()).ok_or(RxMessageFromError::StandardIdTooLong)?)
             };
 
-            let length: usize = (message.inner.cs.dlc() as usize).min(8);
+            let length: usize = crate::flexcan::classic::mailbox::payload_len(message.inner.cs);
 
             Ok(crate::flexcan::classic::frame::Frame {
                 kind,
                 id,
                 length,
                 data: message.inner.payload,
+                fd: message.inner.cs.edl(),
+                brs: message.inner.cs.brs(),
+                timestamp: Some(message.timestamp.as_ticks()),
             })
         }
     }
@@ -445,7 +500,7 @@ pub(in crate::flexcan) mod rx {
 
         // Misc basic setup
         info.control.regs().mcr().modify(|m| m.set_rfen(false)); // Turn off the Legacy FIFO
-        info.control.regs().ctrl2().modify(|m| m.set_rrs(false)); // Store incoming REMOTE frames instead of auto-generating a response frame.
+        info.control.regs().ctrl2().modify(|m| m.set_rrs(true)); // Store incoming REMOTE frames instead of auto-generating a response frame.
         info.control.regs().erfcr().modify(|m| m.set_erfen(true)); // Enable the Enhanced FIFO
         info.control.regs().erfsr().modify(|m| m.set_erfclr(true)); // Clear the Enhanced FIFO
         info.control.regs().erfsr().write(|w| {

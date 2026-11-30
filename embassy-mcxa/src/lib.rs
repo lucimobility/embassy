@@ -62,7 +62,7 @@ pub mod eim;
 pub mod erm;
 #[cfg(feature = "executor-platform")]
 pub mod executor;
-#[cfg(mcxa_can)]
+#[cfg(any(mcxa_can, mcx_n_can))]
 pub mod flexcan;
 #[cfg(mcxa_flexspi)]
 pub mod flexspi;

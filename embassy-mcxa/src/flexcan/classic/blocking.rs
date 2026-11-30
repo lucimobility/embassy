@@ -221,7 +221,7 @@ impl<'d> FlexCanTx<'d, Blocking> {
             }
             mailbox::tx::reclaim_completed(self.info);
             // tx_available == all-ones means no mailbox is currently in use
-            if self.info.tx_available.load(Ordering::Acquire) == u32::MAX {
+            if self.info.tx_available.load(Ordering::Acquire) == self.info.tx_all() {
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -264,7 +264,7 @@ impl<'d> FlexCanTx<'d, Blocking> {
                 return Err(WithTimeout::Error(SendError::BusOff));
             }
             mailbox::tx::reclaim_completed(self.info);
-            if self.info.tx_available.load(Ordering::Acquire) == u32::MAX {
+            if self.info.tx_available.load(Ordering::Acquire) == self.info.tx_all() {
                 return Ok(());
             }
             if Instant::now() >= deadline {

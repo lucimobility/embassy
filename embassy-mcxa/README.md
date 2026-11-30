@@ -133,6 +133,15 @@ and WWDT1 use the MCXA watchdog driver, from `clk_1m` (WWDT1 also from FRO16K
 or `fro_hf_div`) through a 1 to 64 divider; they stop while a debugger halts
 the core. `reset_reason` reads the CMC reset status.
 
+CAN0 and CAN1 use the FlexCAN driver, clocked from PLL0, `clk_in` or FRO_HF
+through `FLEXCANnCLKDIV`, with pin traits generated from the PAC metadata.
+The enhanced RX FIFO receives, timestamped when the frame leaves the FIFO.
+`FlexCanConfig::mode` and `FlexCan::set_operating_mode` select normal,
+listen-only or internal loopback operation; `error_mode` and `error_counters`
+report the bus state, and bus-off recovery is automatic. With
+`FlexCanConfig::fd` the controller runs ISO CAN FD with seven 64-byte transmit
+buffers, frames of up to 64 bytes and the bit rate switch.
+
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
 other chip selections. Use the ordinary

@@ -51,8 +51,14 @@ use maitake_sync::WaitCell;
 use nxp_pac::can as pac;
 pub use timing::TimingError;
 
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::{CanClockSel, CanConfig, CanInstance, Div4};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::periph_helpers::{CanClockSel, Div8};
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::{ClockError, PoweredClock, WakeGuard, enable_and_reset};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::{ClockError, WakeGuard};
 use crate::flexcan::classic::frame::Frame;
 use crate::flexcan::classic::halves::FlexCanPins;
 use crate::flexcan::control::Control;
@@ -101,6 +107,41 @@ pub enum InitError {
 }
 
 /// Configuration settings for a Classic-mode FlexCAN driver instance.
+/// How the controller takes part in the bus (`CTRL1[LOM]`, `CTRL1[LPB]`).
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum OperatingMode {
+    /// Normal operation: transmit, receive, acknowledge and signal errors.
+    #[default]
+    Normal,
+    /// Listen-only: receive without transmitting anything, including
+    /// acknowledgements and error frames. Sends wait until the mode changes.
+    ListenOnly,
+    /// Internal loopback: transmitted frames are received by this controller
+    /// and not driven onto the bus (TX is held recessive). For self-test.
+    Loopback,
+}
+
+/// CAN FD configuration.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct FdConfig {
+    /// Data-phase bit rate, used by frames that set the bit rate switch.
+    /// The functional clock must be an integer multiple of it, with 5 to 49
+    /// time quanta per bit.
+    pub data_bitrate: u32,
+}
+
+/// The bus error counters (`ECR`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ErrorCounters {
+    /// Transmit error counter.
+    pub tx: u8,
+    /// Receive error counter.
+    pub rx: u8,
+}
+
 pub struct FlexCanConfig<'a> {
     /// This setting allows you to enable/disable the
     /// FlexCAN's Protocol Exception feature. This may be
@@ -111,6 +152,15 @@ pub struct FlexCanConfig<'a> {
     /// feature on an instance where it isn't supported, you will get an error
     /// when creating a new `FlexCan` instance.
     pub protocol_exception: bool,
+
+    /// Normal, listen-only or loopback operation; see [`OperatingMode`].
+    /// [`FlexCan::set_operating_mode`] changes it at runtime.
+    pub mode: OperatingMode,
+
+    /// CAN FD operation (ISO CAN FD), or `None` for Classic CAN. In FD mode
+    /// the controller has 7 transmit buffers of 64 bytes instead of 32 of 8
+    /// bytes, and sends and receives both classic and FD frames.
+    pub fd: Option<FdConfig>,
 
     /// This setting allows you to configure your peripheral's RX filters.
     /// See the `FilterConfig` struct docs for more information.
@@ -149,10 +199,17 @@ pub struct FlexCanConfig<'a> {
 
     /// Divider applied to `clock_source`.
     /// Use `Div4::no_div()` for no division.
+    #[cfg(not(feature = "_mcxn"))]
     pub clock_div: Div4,
+
+    /// Divider applied to `clock_source` (`FLEXCANnCLKDIV`).
+    /// Use `Div8::no_div()` for no division.
+    #[cfg(feature = "_mcxn")]
+    pub clock_div: Div8,
 
     /// Deep-sleep behavior for the FlexCAN clock. Use
     /// `PoweredClock::NormalEnabledDeepSleepDisabled` unless you want the FlexCAN to keep running through deep sleep.
+    #[cfg(not(feature = "_mcxn"))]
     pub power: PoweredClock,
 }
 
@@ -172,10 +229,16 @@ impl<'a> Default for FlexCanConfig<'a> {
     fn default() -> Self {
         FlexCanConfig {
             protocol_exception: false,
+            mode: OperatingMode::Normal,
+            fd: None,
             filters: FilterConfig::default(),
             bitrate: 500_000,
             clock_source: CanClockSel::FroHf,
+            #[cfg(not(feature = "_mcxn"))]
             clock_div: Div4::no_div(),
+            #[cfg(feature = "_mcxn")]
+            clock_div: Div8::no_div(),
+            #[cfg(not(feature = "_mcxn"))]
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
         }
     }
@@ -231,6 +294,12 @@ pub(crate) struct Info {
     /// If `1`, the message buffer can be used to transmit a new TX message.
     /// If `0`, the message buffer is currently claimed and in-use.
     pub tx_available: AtomicU32,
+
+    /// The controller runs in CAN FD mode, with 7 message buffers of 64 bytes.
+    pub fd: core::sync::atomic::AtomicBool,
+
+    /// The FD data rate needs transceiver delay compensation (above 1 Mbit/s).
+    pub tdc: core::sync::atomic::AtomicBool,
 
     /// Each bit indicates whether that message buffer was last used to transmit a REMOTE
     /// (RTR = 1) frame. This is needed because after a REMOTE frame is transmitted, the hardware automatically
@@ -301,6 +370,21 @@ pub enum DisableError {
 }
 
 impl Info {
+    /// Whether the controller is in CAN FD mode.
+    pub(crate) fn fd(&self) -> bool {
+        self.fd.load(Ordering::Relaxed)
+    }
+
+    /// The number of message buffers: 32 of 8 bytes, or 7 of 64 bytes in FD mode.
+    pub(crate) fn mb_count(&self) -> usize {
+        if self.fd() { 7 } else { 32 }
+    }
+
+    /// The `tx_available` and `IMASK1` mask covering every message buffer.
+    pub(crate) fn tx_all(&self) -> u32 {
+        if self.fd() { (1 << 7) - 1 } else { u32::MAX }
+    }
+
     /// Resets software state that persists across driver constructions.
     pub(crate) fn reset(&'static self) {
         self.rx_sender.lock(|sender| sender.set(None));
@@ -473,11 +557,24 @@ pub(crate) mod halves {
     }
 }
 
-pub(crate) trait SealedInstance: crate::clocks::Gate<MrccPeriphConfig = CanConfig> {
+#[cfg(not(feature = "_mcxn"))]
+pub(crate) trait InstanceGate: crate::clocks::Gate<MrccPeriphConfig = CanConfig> {}
+#[cfg(not(feature = "_mcxn"))]
+impl<T: crate::clocks::Gate<MrccPeriphConfig = CanConfig>> InstanceGate for T {}
+#[cfg(feature = "_mcxn")]
+pub(crate) trait InstanceGate: crate::clocks::Gate {}
+#[cfg(feature = "_mcxn")]
+impl<T: crate::clocks::Gate> InstanceGate for T {}
+
+pub(crate) trait SealedInstance: InstanceGate {
     fn info() -> &'static Info;
 
     /// This is used to select the correct `MRCC_FLEXCANn_CLKSEL`/`CLKDIV` registers during clock setup.
+    #[cfg(not(feature = "_mcxn"))]
     const CLOCK_INSTANCE: CanInstance;
+    /// The instance number, `n` in `CANn`.
+    #[cfg(feature = "_mcxn")]
+    const INDEX: usize;
     const PERF_INT_INCR: fn();
     const PERF_INT_WAKE_INCR: fn();
 }
@@ -650,6 +747,36 @@ impl<'d, M: Mode> FlexCan<'d, M> {
     pub fn tx_mailbox_full_count(&self) -> u32 {
         self.tx.tx_mailbox_full_count()
     }
+
+    /// The transmit and receive error counters.
+    pub fn error_counters(&self) -> ErrorCounters {
+        functions::error_counters(self.tx.info)
+    }
+
+    /// Switch between normal, listen-only and loopback operation. The
+    /// controller enters Freeze mode for the change, so a frame in progress
+    /// on the bus may be missed; pending transmissions resume afterwards.
+    pub fn set_operating_mode(&mut self, mode: OperatingMode) -> Result<(), InitError> {
+        use embassy_time::Duration;
+
+        let info = self.tx.info;
+        info.control
+            .freeze(Some(Duration::from_millis(10)))
+            .map_err(|_| InitError::Timeout)?;
+        functions::apply_operating_mode(info, mode);
+        info.control.unfreeze();
+        Ok(())
+    }
+
+    /// The current operating mode.
+    pub fn operating_mode(&self) -> OperatingMode {
+        let ctrl1 = self.tx.info.control.regs().ctrl1().read();
+        match (ctrl1.lom(), ctrl1.lpb()) {
+            (_, true) => OperatingMode::Loopback,
+            (true, false) => OperatingMode::ListenOnly,
+            (false, false) => OperatingMode::Normal,
+        }
+    }
 }
 
 /// Big tuple for the pieces produced by `init()` and consumed by the mode-specific constructors.
@@ -722,6 +849,7 @@ fn init<'d, T: Instance>(
     });
 
     // Set up the FlexCAN clock (before messing w/ any registers)
+    #[cfg(not(feature = "_mcxn"))]
     let clock_cfg = CanConfig {
         power: config.power,
         source: config.clock_source,
@@ -731,7 +859,14 @@ fn init<'d, T: Instance>(
 
     // SAFETY: the `Peri<'d, T>` token proves we exclusively own this peripheral
     // and it is not yet in use.
+    #[cfg(not(feature = "_mcxn"))]
     let parts = unsafe { enable_and_reset::<T>(&clock_cfg).map_err(InitError::ClockSetup)? };
+    // SAFETY: as above.
+    #[cfg(feature = "_mcxn")]
+    let parts = unsafe {
+        crate::clocks::periph_helpers::enable_can::<T>(T::INDEX, config.clock_source, config.clock_div)
+            .map_err(InitError::ClockSetup)?
+    };
     let src_clk_hz = parts.freq;
     let _wake_guard = parts.wake_guard;
     let peripheral_rollback = DropGuard::new((), |()| match info.disable_peripheral() {
@@ -764,8 +899,17 @@ fn init<'d, T: Instance>(
             .modify(|m| m.set_prexcen(config.protocol_exception));
     }
 
-    // Disable FDCAN
-    info.control.regs().mcr().modify(|m| m.set_fden(false));
+    // CAN FD: ISO CAN FD frame format, 64-byte message buffers, the bit rate
+    // switch enabled, and data-phase timing.
+    info.fd.store(config.fd.is_some(), Ordering::Relaxed);
+    info.control.regs().mcr().modify(|m| m.set_fden(config.fd.is_some()));
+    if config.fd.is_some() {
+        info.control.regs().ctrl2().modify(|m| m.set_isocanfden(true));
+        info.control.regs().fdctrl().modify(|m| {
+            m.set_mbdsr0(pac::Mbdsr0::from_bits(3));
+            m.set_fdrate(true);
+        });
+    }
 
     // Route bus-off events to the ISR, and enable autorecovery.
     info.control.regs().ctrl1().modify(|w| {
@@ -778,17 +922,28 @@ fn init<'d, T: Instance>(
         w.set_boffdonemsk(true);
     });
 
-    // Use expanded bit timing
-    info.control.regs().ctrl2().modify(|m| m.set_bte(true));
+    // Use expanded bit timing. TASD and EACEN as NXP's FLEXCAN_Init sets them:
+    // arbitration may start up to 22 bits into the CRC field, and RX message
+    // buffer matching compares IDE and RTR.
+    info.control.regs().ctrl2().modify(|m| {
+        m.set_bte(true);
+        m.set_tasd(0x16);
+        m.set_eacen(true);
+    });
 
     // Set the bit rate. The internal `timing::` functions use the term "baud rate" to keep parity
     // with NXP's C FlexCAN timing code, but everything exposes publicly by this module uses the term "bitrate".
     timing::set_baudrate(info, src_clk_hz, config.bitrate).map_err(InitError::TimingError)?;
+    let tdc = match config.fd {
+        Some(fd) => timing::set_data_bitrate(info, src_clk_hz, fd.data_bitrate).map_err(InitError::TimingError)?,
+        None => false,
+    };
+    info.tdc.store(tdc, Ordering::Relaxed);
+    functions::apply_operating_mode(info, config.mode);
 
     // As of rn this FlexCAN driver is based around the idea that all 32 message buffers are dedicated to TX.
     // So, this isn't something the user should be able to configure.
-    const NUM_MESSAGE_BUFFERS: u8 = 32;
-    info.control.set_number_of_message_buffers(NUM_MESSAGE_BUFFERS);
+    info.control.set_number_of_message_buffers(info.mb_count() as u8);
 
     // Setup rx and tx stuff
     mailbox::tx::setup(info).map_err(|_| InitError::Timeout)?;
@@ -806,7 +961,36 @@ fn init<'d, T: Instance>(
 /// This module contains implementations for functions that are needed on all `FlexCan` structs,
 /// and can't be delegated to TX or RX specifically.
 mod functions {
-    use super::{BusErrorMode, Info, pac};
+    use super::{BusErrorMode, ErrorCounters, Info, OperatingMode, pac};
+
+    /// Program `CTRL1[LOM]` and `CTRL1[LPB]`, and enable transceiver delay
+    /// compensation when the FD data rate needs it, except in loopback, where
+    /// there is no transceiver delay to measure and enabling it breaks every
+    /// bit-rate-switched frame. The controller must be frozen.
+    pub fn apply_operating_mode(info: &Info, mode: OperatingMode) {
+        use core::sync::atomic::Ordering;
+
+        info.control.regs().ctrl1().modify(|w| {
+            w.set_lom(mode == OperatingMode::ListenOnly);
+            w.set_lpb(mode == OperatingMode::Loopback);
+        });
+        let tdc = info.tdc.load(Ordering::Relaxed) && mode != OperatingMode::Loopback;
+        info.control.regs().etdc().modify(|w| w.set_etdcen(tdc));
+        // Loopback receives the controller's own frames only with
+        // self-reception enabled.
+        if mode == OperatingMode::Loopback {
+            info.control.regs().mcr().modify(|w| w.set_srxdis(false));
+        }
+    }
+
+    /// The error counters from `ECR`.
+    pub fn error_counters(info: &Info) -> ErrorCounters {
+        let ecr = info.control.regs().ecr().read();
+        ErrorCounters {
+            tx: ecr.txerrcnt(),
+            rx: ecr.rxerrcnt(),
+        }
+    }
 
     /// Returns the error mode the FlexCAN is currently in.
     /// See `BusErrorMode`.

@@ -118,6 +118,43 @@ pub(crate) fn set_baudrate(info: &Info, src_clk_hz: u32, baud_rate_bps: u32) -> 
     set_timing_config(info, config)
 }
 
+/// Program the CAN FD data phase (`EPRS[EDPRESDIV]`, `EDCBT`, `ETDC`) for
+/// `bitrate` from a `src_clk_hz` protocol-engine clock.
+///
+/// Picks the smallest prescaler that gives at most 49 time quanta per bit
+/// (`DTSEG1` up to 32, `DTSEG2` up to 16), with the sample point near 75% and
+/// the resynchronization jump width equal to phase segment 2. The
+/// transceiver delay compensation offset is set at the sample point; whether
+/// compensation runs is up to the operating mode (see
+/// `functions::apply_operating_mode`). Returns whether the data rate needs it
+/// (above 1 Mbit/s).
+pub(crate) fn set_data_bitrate(info: &Info, src_clk_hz: u32, bitrate: u32) -> Result<bool, TimingError> {
+    if bitrate == 0 {
+        return Err(TimingError::ZeroBitrate);
+    }
+    let (presc, tseg1, tseg2) = (1..=1024u32)
+        .filter(|presc| src_clk_hz.is_multiple_of(presc * bitrate))
+        .map(|presc| (presc, src_clk_hz / (presc * bitrate)))
+        .find(|&(_, tq)| (5..=49).contains(&tq))
+        .map(|(presc, tq)| {
+            let tseg2 = (tq / 4).clamp(2, 16);
+            (presc, tq - 1 - tseg2, tseg2)
+        })
+        .filter(|&(_, tseg1, _)| (1..=32).contains(&tseg1))
+        .ok_or(TimingError::NoValidTimingFound)?;
+
+    let regs = info.control.regs();
+    regs.eprs().modify(|w| w.set_edpresdiv((presc - 1) as u16));
+    regs.edcbt().write(|w| {
+        w.set_dtseg1((tseg1 - 1) as u8);
+        w.set_dtseg2((tseg2 - 1) as u8);
+        w.set_drjw((tseg2 - 1) as u8);
+    });
+    let offset = ((1 + tseg1) * presc).min(127);
+    regs.etdc().write(|w| w.set_etdcoff(offset as u8));
+    Ok(bitrate > 1_000_000)
+}
+
 /// Rust version of `FLEXCAN_GetSegments()` from the NXP Zephyr HAL.
 fn get_segments(baud_rate_bps: u32, tq_num: u32, timing_config: &mut FlexcanTimingConfig) {
     let seg_1_max: u32 = MAX_NTSEG2 + 1;

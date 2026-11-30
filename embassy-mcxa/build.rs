@@ -100,6 +100,7 @@ fn main() {
         generated.push(generate_ctimer_pin_impls());
         generated.push(generate_mcxn_cmp_pin_impls());
         generated.push(generate_mcxn_rtc_clkout_pin_impls());
+        generated.push(generate_flexcan_pin_impls());
     }
     generated.extend([generate_dma_requests_enum(), generate_dma_impls()]);
     if !is_mcxn() {
@@ -245,6 +246,7 @@ fn generate_cc_gates() -> TokenStream {
                 || is_numbered(peripheral.name, "CMP")
                 || is_numbered(peripheral.name, "RTC")
                 || is_numbered(peripheral.name, "WWDT")
+                || is_numbered(peripheral.name, "CAN")
                 || is_numbered(peripheral.name, "DMA")
                 || peripheral.name == "OSTIMER0")
         {
@@ -329,7 +331,7 @@ fn generate_instance_calls() -> TokenStream {
         "can",
     ];
     const MCXN_REQUIRES_INSTANCE: &[&str] = &[
-        "adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp", "ctimer", "cmp", "wwdt",
+        "adc", "gpio", "lpuart", "lpi2c", "lpspi", "opamp", "ctimer", "cmp", "wwdt", "can",
     ];
     let requires_instance = if is_mcxn() {
         MCXN_REQUIRES_INSTANCE

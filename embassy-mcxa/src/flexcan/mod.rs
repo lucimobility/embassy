@@ -1,6 +1,6 @@
 //! FlexCAN support.
 //!
-//! This module provides an interface for interacting with the FlexCAN peripheral on MCXA chips.
+//! This module provides an interface for interacting with the FlexCAN peripheral on MCXA and MCXN chips.
 //!
 //! ### Getting Started
 //!
@@ -8,7 +8,9 @@
 //! See the [classic] module for docs/example code pertaining to getting everything set up for classic CAN.
 //!
 //! #### CAN FD
-//! This HAL does not yet support FlexCAN's CAN FD mode.
+//! Set `FlexCanConfig::fd` to run the [classic] driver in CAN FD mode: it then sends and receives
+//! classic frames and FD frames of up to 64 bytes ([`classic::frame::Frame::new_fd`]), with the
+//! bit rate switch.
 
 pub mod classic;
 pub(crate) mod control;
@@ -46,7 +48,7 @@ impl<T: crate::gpio::SealedPin> sealed::Sealed for T {}
 /// automatically by `embassy-mcxa`'s `build.rs`.
 pub trait TxPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
     /// The port mux setting that selects the TXD function for this pin.
-    const MUX: crate::pac::port::Mux;
+    const MUX: crate::gpio::Mux;
     /// Configure the pin for FlexCAN TXD usage.
     fn as_tx(&self);
 }
@@ -58,7 +60,7 @@ pub trait TxPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
 /// generated automatically by `embassy-mcxa`'s `build.rs`.
 pub trait RxPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
     /// The port mux setting that selects the RXD function for this pin.
-    const MUX: crate::pac::port::Mux;
+    const MUX: crate::gpio::Mux;
     /// Configure the pin for FlexCAN RXD usage.
     fn as_rx(&self);
 }
@@ -68,12 +70,20 @@ pub trait RxPin<T: Instance>: Into<AnyPin> + sealed::Sealed + PeripheralType {
 macro_rules! impl_flexcan_pin {
     ($inst:ident, $pin:ident, $alt:ident, TXD) => {
         impl $crate::flexcan::TxPin<$crate::peripherals::$inst> for $crate::peripherals::$pin {
-            const MUX: $crate::pac::port::Mux = $crate::pac::port::Mux::$alt;
+            const MUX: $crate::gpio::Mux = $crate::gpio::Mux::$alt;
             fn as_tx(&self) {
                 use $crate::gpio::SealedPin;
                 self.set_pull($crate::gpio::Pull::Disabled);
-                self.set_slew_rate($crate::gpio::SlewRate::Fast.into());
-                self.set_drive_strength($crate::gpio::DriveStrength::Normal.into());
+                #[cfg(not(feature = "_mcxn"))]
+                {
+                    self.set_slew_rate($crate::gpio::SlewRate::Fast.into());
+                    self.set_drive_strength($crate::gpio::DriveStrength::Normal.into());
+                }
+                #[cfg(feature = "_mcxn")]
+                {
+                    self.set_slew_rate($crate::gpio::SlewRate::Fast);
+                    self.set_drive_strength($crate::gpio::DriveStrength::Normal);
+                }
                 self.set_function(<Self as $crate::flexcan::TxPin<$crate::peripherals::$inst>>::MUX);
                 self.set_enable_input_buffer(false);
                 self.set_input_enabled(true);
@@ -82,7 +92,7 @@ macro_rules! impl_flexcan_pin {
     };
     ($inst:ident, $pin:ident, $alt:ident, RXD) => {
         impl $crate::flexcan::RxPin<$crate::peripherals::$inst> for $crate::peripherals::$pin {
-            const MUX: $crate::pac::port::Mux = $crate::pac::port::Mux::$alt;
+            const MUX: $crate::gpio::Mux = $crate::gpio::Mux::$alt;
             fn as_rx(&self) {
                 use $crate::gpio::SealedPin;
                 self.set_pull($crate::gpio::Pull::Disabled);
@@ -115,6 +125,8 @@ macro_rules! impl_can_instance {
                     static INFO: $crate::flexcan::classic::Info = $crate::flexcan::classic::Info {
                         control: $crate::flexcan::control::Control::new($crate::pac::[<CAN $n>]),
                         tx_available: core::sync::atomic::AtomicU32::new(0),
+                        fd: core::sync::atomic::AtomicBool::new(false),
+                        tdc: core::sync::atomic::AtomicBool::new(false),
                         tx_remote: core::sync::atomic::AtomicU32::new(0),
                         prexcen_supported: $n == 0, // Protocol Exception is only supported on CAN0.
                         tx_mailbox_full_count: core::sync::atomic::AtomicU32::new(0),
@@ -131,7 +143,10 @@ macro_rules! impl_can_instance {
                     &INFO
                 }
 
+                #[cfg(not(feature = "_mcxn"))]
                 const CLOCK_INSTANCE: $crate::clocks::periph_helpers::CanInstance = $crate::clocks::periph_helpers::CanInstance::[<Can $n>];
+                #[cfg(feature = "_mcxn")]
+                const INDEX: usize = $n;
                 const PERF_INT_INCR: fn() = $crate::perf_counters::[<incr_interrupt_can $n>];
                 const PERF_INT_WAKE_INCR: fn() = $crate::perf_counters::[<incr_interrupt_can $n _wake>];
             }

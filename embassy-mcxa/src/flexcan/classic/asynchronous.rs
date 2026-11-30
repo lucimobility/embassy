@@ -233,7 +233,7 @@ impl<'d> FlexCanTx<'d, Async> {
                 .tx_waker
                 .wait_for(|| {
                     mailbox::tx::reclaim_completed(info);
-                    info.tx_available.load(Ordering::Acquire) == u32::MAX
+                    info.tx_available.load(Ordering::Acquire) == info.tx_all()
                         || functions::error_mode(info) == BusErrorMode::BusOff
                 })
                 .await;
@@ -241,7 +241,7 @@ impl<'d> FlexCanTx<'d, Async> {
             if self.error_mode() == BusErrorMode::BusOff {
                 return Err(SendError::BusOff);
             }
-            if info.tx_available.load(Ordering::Acquire) == u32::MAX {
+            if info.tx_available.load(Ordering::Acquire) == info.tx_all() {
                 return Ok(());
             }
         }

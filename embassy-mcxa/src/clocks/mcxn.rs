@@ -957,6 +957,89 @@ pub mod periph_helpers {
         })
     }
 
+    /// `CANn` functional clock source (`FLEXCANnCLKSEL`, RM 33.3.24).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[non_exhaustive]
+    pub enum CanClockSel {
+        /// PLL0's output, when the clock profile runs PLL0.
+        Pll0,
+        /// `clk_in`, the system oscillator, when configured
+        /// ([`ClocksConfig::sosc`](super::config::ClocksConfig::sosc)).
+        ClkIn,
+        /// FRO_HF, FIRC's 48 MHz output.
+        FroHf,
+    }
+
+    impl CanClockSel {
+        fn sel_bits(self) -> u32 {
+            match self {
+                Self::Pll0 => 1,
+                Self::ClkIn => 2,
+                Self::FroHf => 3,
+            }
+        }
+
+        fn freq(self) -> Result<u32, ClockError> {
+            match self {
+                Self::Pll0 => super::with_clocks(|c| c.pll0_clk.map(|c| c.frequency))
+                    .flatten()
+                    .ok_or(ClockError::SourceDisabled),
+                Self::ClkIn => super::with_clocks(|c| c.clk_in.map(|c| c.frequency))
+                    .flatten()
+                    .ok_or(ClockError::SourceDisabled),
+                Self::FroHf => super::with_clocks(|c| c.pll0_clk.is_some() || c.fro_hf_div.is_some())
+                    .filter(|&running| running)
+                    .map(|_| super::pll::FIRC_48M_HZ)
+                    .ok_or(ClockError::SourceDisabled),
+            }
+        }
+    }
+
+    /// Select and divide `CANn`'s functional clock, then reset and enable the
+    /// controller. The source and divider are programmed while its bus clock is
+    /// gated.
+    ///
+    /// # Safety
+    ///
+    /// No other driver may be using `CANn`.
+    pub(crate) unsafe fn enable_can<G: Gate>(
+        index: usize,
+        source: CanClockSel,
+        div: Div8,
+    ) -> Result<PreEnableParts, ClockError> {
+        let source_hz = source.freq()?;
+        let syscon = pac::SYSCON0;
+        let (clksel, clkdiv) = match index {
+            0 => (syscon.flexcan0clksel().as_ptr() as *mut u32, syscon.flexcan0clkdiv()),
+            _ => (syscon.flexcan1clksel().as_ptr() as *mut u32, syscon.flexcan1clkdiv()),
+        };
+
+        unsafe { G::disable()? };
+        // SAFETY: `FLEXCANnCLKSEL` is a SYSCON register whose SEL field
+        // occupies bits 2:0; the two instances' fields have different PAC
+        // types.
+        unsafe { clksel.write_volatile(source.sel_bits()) };
+        clkdiv.write(|w| {
+            w.set_div(div.into_bits());
+            w.set_halt(true);
+            w.set_reset(true);
+        });
+        clkdiv.write(|w| w.set_div(div.into_bits()));
+        wait(ClockPhase::PeripheralGate, || !clkdiv.read().unstab())?;
+        // SAFETY: as above.
+        let sel = unsafe { clksel.read_volatile() } & 0x7;
+        if sel != source.sel_bits() || clkdiv.read().div() != div.into_bits() {
+            return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+        }
+        unsafe { G::initialize()? };
+
+        Ok(PreEnableParts {
+            freq: source_hz / div.into_divisor(),
+            wake_guard: None,
+        })
+    }
+
     /// `WWDTn` functional clock source. WWDT0 takes `clk_1m` only; WWDT1
     /// selects among all three (`WDT1CLKSEL`, RM 33.3.19).
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
