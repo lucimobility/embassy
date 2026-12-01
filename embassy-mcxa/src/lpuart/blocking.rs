@@ -243,14 +243,7 @@ impl<'a> LpuartTx<'a, Blocking> {
 
     /// Flush LPUART TX blocking execution until all data has been transmitted.
     pub fn blocking_flush(&mut self) -> Result<(), Error> {
-        while self.info.regs().water().read().txcount() != 0 {
-            // Wait for TX FIFO to drain
-        }
-
-        // Wait for last character to shift out
-        while !self.info.regs().stat().read().tc() {
-            // Wait for transmission to complete
-        }
+        while !tx_complete(self.info) {}
 
         single_wire_release(self.info, self.state);
         Ok(())
@@ -258,13 +251,7 @@ impl<'a> LpuartTx<'a, Blocking> {
 
     /// Flush LPUART TX.
     pub fn flush(&mut self) -> Result<(), Error> {
-        // Check if TX FIFO is empty
-        if self.info.regs().water().read().txcount() != 0 {
-            return Err(Error::TxBusy);
-        }
-
-        // Check if transmission is complete
-        if !self.info.regs().stat().read().tc() {
+        if !tx_complete(self.info) {
             return Err(Error::TxBusy);
         }
 

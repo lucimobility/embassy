@@ -433,12 +433,7 @@ impl<'a> LpuartTx<'a, Buffered> {
         Ok(self
             .state
             .tx_waker
-            .wait_for(|| {
-                let tx_empty = self.state.tx_buf.is_empty();
-                let fifo_empty = self.info.regs().water().read().txcount() == 0;
-                let tc_complete = self.info.regs().stat().read().tc();
-                tx_empty && fifo_empty && tc_complete
-            })
+            .wait_for(|| self.state.tx_buf.is_empty() && tx_complete(self.info))
             .await?)
     }
 

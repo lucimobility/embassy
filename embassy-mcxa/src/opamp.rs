@@ -201,7 +201,10 @@ pub struct Opamp<'d, T: Instance> {
 impl<'d, T: Instance> Opamp<'d, T> {
     /// Unity-gain buffer of INP1: `Vout = Vinp1`.
     ///
-    /// The output is on the OUT pad and on `OPAMPx_INT`. INN is not used.
+    /// The output is on the OUT pad and on `OPAMPx_INT`. OUTSW joins the gain
+    /// ladder to the output (RM 46.3.1.6), so INN should float: a grounded
+    /// INN draws current through the ladder, and near the upper rail INT
+    /// reads tens of millivolts below OUT.
     pub fn new_buffer(
         peri: Peri<'d, T>,
         input: Peri<'d, impl Inp1Pin<T>>,

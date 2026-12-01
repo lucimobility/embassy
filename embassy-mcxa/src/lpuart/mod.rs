@@ -466,15 +466,22 @@ fn single_wire_release(info: &'static Info, state: &'static State) {
 
 /// Wait for all transmit operations to complete
 fn wait_for_tx_complete(info: &'static Info) {
-    // Wait for TX FIFO to empty
-    while info.regs().water().read().txcount() != 0 {
-        // Wait for TX FIFO to drain
-    }
+    while !tx_complete(info) {}
+}
 
-    // Wait for last character to shift out (TC = Transmission Complete)
-    while !info.regs().stat().read().tc() {
-        // Wait for transmission to complete
+/// Whether the transmitter has nothing left to send: the TX FIFO is empty and
+/// the last character has shifted out (`STAT[TC]`).
+///
+/// In single-wire mode TXD is released (`CTRL[TXDIR]` = 0) only once that is
+/// so, and TC can then stay clear: enabling TE queues an idle preamble, which
+/// waits for TXD to be driven again.
+fn tx_complete(info: &'static Info) -> bool {
+    let regs = info.regs();
+    let ctrl = regs.ctrl().read();
+    if ctrl.loops() && ctrl.rsrc() && !ctrl.txdir() {
+        return true;
     }
+    regs.water().read().txcount() == 0 && regs.stat().read().tc()
 }
 
 fn check_and_clear_rx_errors(info: &'static Info) -> Result<(), Error> {

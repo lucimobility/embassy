@@ -1,8 +1,9 @@
 //! Single-wire half-duplex LPUART on the FRDM-MCXN947.
 //!
 //! Wiring: one jumper between Arduino header J2 pin 20 (P4_1, LPUART2 TXD)
-//! and J2 pin 12 (P0_25, LPUART1 TXD). Both LPUARTs run in single-wire mode
-//! on their TXD pad: LPUART2 buffered, LPUART1 blocking.
+//! and J2 pin 15 (P1_1, LPUART3 TXD). Both LPUARTs run in single-wire mode
+//! on their TXD pad: LPUART2 buffered, LPUART3 blocking. The pins are clear
+//! of LPSPI1 (P0_24 to P0_27), so the SPI loopback jumper can stay fitted.
 //!
 //! The test sends a block each way, checks that neither side receives its
 //! own transmission and that both release the line afterwards, then repeats
@@ -45,7 +46,7 @@ fn pattern(seed: u8) -> [u8; LEN] {
 
 /// Whether neither LPUART is driving its TXD pad.
 fn lines_released() -> bool {
-    !hal::pac::LPUART2.ctrl().read().txdir() && !hal::pac::LPUART1.ctrl().read().txdir()
+    !hal::pac::LPUART2.ctrl().read().txdir() && !hal::pac::LPUART3.ctrl().read().txdir()
 }
 
 async fn exchange(
@@ -109,7 +110,7 @@ async fn main(_spawner: Spawner) {
     let mut tx_buf = [0u8; 64];
     let mut rx_buf = [0u8; 64];
     let mut a = Lpuart::new_buffered_half_duplex(p.LPUART2, p.P4_1, Irqs, &mut tx_buf, &mut rx_buf, config).unwrap();
-    let mut b = Lpuart::new_blocking_half_duplex(p.LPUART1, p.P0_25, config).unwrap();
+    let mut b = Lpuart::new_blocking_half_duplex(p.LPUART3, p.P1_1, config).unwrap();
 
     let (mut pass, mut fail) = (0, 0);
     check(lines_released(), "both lines start released", &mut pass, &mut fail);
