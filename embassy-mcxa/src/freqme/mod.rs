@@ -8,21 +8,49 @@
 //! Blocking measurements require running input clocks and have no timeout.
 //! Async measurements may be wrapped in [`embassy_time::with_timeout`]; dropping
 //! the future stops the measurement and masks/clears its interrupt source.
+//!
+//! On MCXN the inputs are routed through INPUTMUX `FREQMEAS_REF` and
+//! `FREQMEAS_TAR`. Measured on an MCXN947 against its 24 MHz crystal, RESULT
+//! reads one or two counts below the target cycles in the window, whether the
+//! target is slower or faster than the reference (PLL0 at exactly 6.25 times
+//! the crystal reads 6 553 598 or 6 553 599 over 2^20 crystal cycles, varying
+//! between resets), and two below when the target is the reference clock
+//! itself. Frequencies on MCXN therefore add one count, which leaves them
+//! within a count of the truth; MCXA keeps the NXP SDK's two-count
+//! subtraction. Pulse-width and external-pin inputs, and the async mode (MCXN
+//! has no FREQME interrupt line), are not available on MCXN.
 
 use core::marker::PhantomData;
+#[cfg(not(feature = "_mcxn"))]
 use core::mem::DropGuard;
+#[cfg(not(feature = "_mcxn"))]
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(not(feature = "_mcxn"))]
 use maitake_sync::WaitCell;
 
 pub use crate::clocks::periph_helpers::FreqmeClockSel as ClockSource;
-use crate::clocks::periph_helpers::{FreqmeConfig, FreqmeTargetClockSel, SPConfHelper};
-use crate::clocks::{ClockError, Gate, PoweredClock, WakeGuard, enable_and_reset, with_clocks};
+pub use crate::clocks::periph_helpers::FreqmeTargetClockSel;
+#[cfg(not(feature = "_mcxn"))]
+use crate::clocks::periph_helpers::{FreqmeConfig, SPConfHelper};
+use crate::clocks::{ClockError, Gate, WakeGuard};
+#[cfg(not(feature = "_mcxn"))]
+use crate::clocks::{PoweredClock, enable_and_reset, with_clocks};
+#[cfg(not(feature = "_mcxn"))]
+use crate::interrupt;
+#[cfg(not(feature = "_mcxn"))]
 use crate::interrupt::typelevel::Interrupt;
-use crate::{Peri, PeripheralType, interrupt, pac, peripherals};
+use crate::{Peri, PeripheralType, pac, peripherals};
 
+#[cfg(not(feature = "_mcxn"))]
 // Software completion tag; hardware RESULT occupies only the lower 31 bits.
 const COMPLETED: u32 = 1 << 31;
+
+/// Counts added to RESULT before conversion.
+#[cfg(not(feature = "_mcxn"))]
+const COUNT_CORRECTION: i64 = -2;
+#[cfg(feature = "_mcxn")]
+const COUNT_CORRECTION: i64 = 1;
 
 /// Measurement window of 2^exponent reference-clock cycles.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
@@ -56,7 +84,8 @@ pub(crate) fn window_fits(reference_hz: u32, target_hz: u32, scale: ReferenceSca
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum ConversionError {
-    /// Raw count is below two; the SDK's subtraction would underflow.
+    /// Raw count is below two on MCXA, so the SDK's subtraction would
+    /// underflow.
     ResultTooSmall,
     /// Calculated frequency exceeds `u32::MAX` Hz.
     Overflow,
@@ -80,15 +109,16 @@ impl Measurement {
         }
     }
 
-    /// Unmodified 31-bit hardware RESULT, before the SDK count correction.
+    /// Unmodified 31-bit hardware RESULT, before any count correction.
     pub const fn raw_count(self) -> u32 {
         self.raw_count
     }
 
-    /// Target frequency in Hz, rounded down using the SDK equation.
+    /// Target frequency in Hz, rounded down.
     pub fn frequency_hz(self) -> Result<u32, ConversionError> {
-        let count = self.raw_count.checked_sub(2).ok_or(ConversionError::ResultTooSmall)?;
-        let hz = u64::from(count) * u64::from(self.reference_hz) / u64::from(self.scale.cycles());
+        let count =
+            u64::try_from(i64::from(self.raw_count) + COUNT_CORRECTION).map_err(|_| ConversionError::ResultTooSmall)?;
+        let hz = count * u64::from(self.reference_hz) / u64::from(self.scale.cycles());
         u32::try_from(hz).map_err(|_| ConversionError::Overflow)
     }
 }
@@ -99,6 +129,7 @@ impl Measurement {
 pub struct Config {
     /// Required input-clock availability. Active-only operation retains a
     /// wake guard; `AlwaysEnabled` requires both inputs to run in deep sleep.
+    #[cfg(not(feature = "_mcxn"))]
     pub power: PoweredClock,
     /// Reference clock; its configured frequency is used in Hz conversion.
     pub reference: ClockSource,
@@ -115,6 +146,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            #[cfg(not(feature = "_mcxn"))]
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
             reference: ClockSource::Fro12m,
             target: FreqmeTargetClockSel::Fro12m,
@@ -154,8 +186,11 @@ impl sealed::SealedMode for Blocking {}
 impl Mode for Blocking {}
 
 /// Interrupt-driven measurement mode.
+#[cfg(not(feature = "_mcxn"))]
 pub struct Async;
+#[cfg(not(feature = "_mcxn"))]
 impl sealed::SealedMode for Async {}
+#[cfg(not(feature = "_mcxn"))]
 impl Mode for Async {}
 
 /// Owned frequency measurement driver, independent of the peripheral instance.
@@ -168,6 +203,28 @@ pub struct Freqme<'d, M: Mode> {
 }
 
 impl<'d, M: Mode> Freqme<'d, M> {
+    #[cfg(feature = "_mcxn")]
+    fn new_inner<T: Instance>(_peri: Peri<'d, T>, config: Config) -> Result<Self, Error> {
+        let info = T::info();
+        let reference_hz = critical_section::with(|_| {
+            // SAFETY: the peripheral token proves exclusive ownership.
+            unsafe { T::initialize() }.map_err(Error::ClockSetup)?;
+            let hz =
+                crate::clocks::periph_helpers::route_freqme(config.reference, config.target, config.reference_scale)
+                    .map_err(Error::ClockSetup)?;
+            info.stop();
+            Ok(hz)
+        })?;
+        Ok(Self {
+            info,
+            reference_hz,
+            scale: config.reference_scale,
+            _wake_guard: None,
+            _phantom: PhantomData,
+        })
+    }
+
+    #[cfg(not(feature = "_mcxn"))]
     fn new_inner<T: Instance>(_peri: Peri<'d, T>, config: Config) -> Result<Self, Error> {
         let clock_config = FreqmeConfig {
             power: config.power,
@@ -267,6 +324,7 @@ impl<'d> Freqme<'d, Blocking> {
     }
 }
 
+#[cfg(not(feature = "_mcxn"))]
 impl<'d> Freqme<'d, Async> {
     /// Create an interrupt-driven driver with its FREQME interrupt binding.
     pub fn new_async<T: Instance>(
@@ -311,6 +369,17 @@ impl<'d, M: Mode> embassy_embedded_hal::SetConfig for Freqme<'d, M> {
     /// Acquisition remains stopped on success or failure. On error the last
     /// accepted routing, cached frequency/window and WakeGuard are retained.
     /// Start again with `oneshot`, `continuous` or a mode-specific wait method.
+    #[cfg(feature = "_mcxn")]
+    fn set_config(&mut self, config: &Self::Config) -> Result<(), Self::ConfigError> {
+        self.stop();
+        self.reference_hz =
+            crate::clocks::periph_helpers::route_freqme(config.reference, config.target, config.reference_scale)
+                .map_err(Error::ClockSetup)?;
+        self.scale = config.reference_scale;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "_mcxn"))]
     fn set_config(&mut self, config: &Self::Config) -> Result<(), Self::ConfigError> {
         self.stop();
         let clock_config = FreqmeConfig {
@@ -337,9 +406,20 @@ impl<M: Mode> Drop for Freqme<'_, M> {
     }
 }
 
-trait SealedInstance: Gate<MrccPeriphConfig = FreqmeConfig> {
+#[cfg(not(feature = "_mcxn"))]
+trait InstanceGate: Gate<MrccPeriphConfig = FreqmeConfig> {}
+#[cfg(not(feature = "_mcxn"))]
+impl<T: Gate<MrccPeriphConfig = FreqmeConfig>> InstanceGate for T {}
+#[cfg(feature = "_mcxn")]
+trait InstanceGate: Gate {}
+#[cfg(feature = "_mcxn")]
+impl<T: Gate> InstanceGate for T {}
+
+trait SealedInstance: InstanceGate {
     fn info() -> &'static Info;
+    #[cfg(not(feature = "_mcxn"))]
     const PERF_INT_INCR: fn();
+    #[cfg(not(feature = "_mcxn"))]
     const PERF_INT_WAKE_INCR: fn();
 }
 
@@ -347,11 +427,13 @@ trait SealedInstance: Gate<MrccPeriphConfig = FreqmeConfig> {
 #[allow(private_bounds)]
 pub trait Instance: SealedInstance + PeripheralType + 'static + Send {
     /// Associated interrupt.
+    #[cfg(not(feature = "_mcxn"))]
     type Interrupt: interrupt::typelevel::Interrupt;
 }
 
 enum InterruptEnable {
     Disabled,
+    #[cfg_attr(feature = "_mcxn", allow(dead_code))]
     Enabled,
 }
 
@@ -374,7 +456,9 @@ impl From<MeasurementMode> for bool {
 
 struct Info {
     regs: pac::freqme::Freqme,
+    #[cfg(not(feature = "_mcxn"))]
     wait_cell: WaitCell,
+    #[cfg(not(feature = "_mcxn"))]
     completed_result: AtomicU32,
 }
 
@@ -404,6 +488,7 @@ impl Info {
                 w.set_result_ready_stat(true);
             });
             cortex_m::asm::dsb();
+            #[cfg(not(feature = "_mcxn"))]
             self.completed_result.store(0, Ordering::Release);
         });
     }
@@ -422,8 +507,10 @@ impl Info {
 }
 
 /// FREQME interrupt handler. Bind it to the instance's interrupt.
+#[cfg(not(feature = "_mcxn"))]
 pub struct InterruptHandler<T: Instance>(PhantomData<T>);
 
+#[cfg(not(feature = "_mcxn"))]
 impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandler<T> {
     unsafe fn on_interrupt() {
         T::PERF_INT_INCR();
@@ -432,6 +519,8 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
             // An active lower-priority ISR may resume after a higher-priority
             // task drops the driver. NVIC masking alone cannot stop it. Check
             // the gate inside the same CS as teardown before accessing MMIO.
+            // (MCXN never gates FREQME off after construction.)
+            #[cfg(not(feature = "_mcxn"))]
             if !T::is_clock_enabled() {
                 T::Interrupt::disable();
                 return;
@@ -455,16 +544,21 @@ impl SealedInstance for peripherals::FREQME0 {
     fn info() -> &'static Info {
         static INFO: Info = Info {
             regs: pac::FREQME0,
+            #[cfg(not(feature = "_mcxn"))]
             wait_cell: WaitCell::new(),
+            #[cfg(not(feature = "_mcxn"))]
             completed_result: AtomicU32::new(0),
         };
         &INFO
     }
 
+    #[cfg(not(feature = "_mcxn"))]
     const PERF_INT_INCR: fn() = crate::perf_counters::incr_interrupt_freqme0;
+    #[cfg(not(feature = "_mcxn"))]
     const PERF_INT_WAKE_INCR: fn() = crate::perf_counters::incr_interrupt_freqme0_wake;
 }
 
 impl Instance for peripherals::FREQME0 {
+    #[cfg(not(feature = "_mcxn"))]
     type Interrupt = interrupt::typelevel::FREQME0;
 }

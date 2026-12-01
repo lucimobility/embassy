@@ -252,6 +252,37 @@ fn configure_baudrate(info: &'static Info, baudrate_bps: u32, clock_freq: u32) -
     Ok(())
 }
 
+/// See [`Lpuart::set_baudrate`].
+fn set_baudrate(info: &'static Info, state: &'static State, baudrate_bps: u32) -> Result<(), Error> {
+    let (osr, sbr) = calculate_baudrate(baudrate_bps, state.clock_hz.load(Ordering::Relaxed))?;
+    with_transceiver_disabled(info, || {
+        info.regs().baud().modify(|w| {
+            w.set_osr((osr - 1).into());
+            w.set_sbr(sbr);
+            w.set_bothedge(osr > 3 && osr < 8);
+        })
+    });
+    Ok(())
+}
+
+/// See [`Lpuart::set_parity`].
+fn set_parity(info: &'static Info, parity_mode: Option<bool>) -> Result<(), Error> {
+    let ctrl = info.regs().ctrl().read();
+    let nine_data_bits = ctrl.m() && !ctrl.pe();
+    if nine_data_bits && parity_mode.is_some() {
+        return Err(Error::InvalidArgument);
+    }
+    with_transceiver_disabled(info, || {
+        info.regs().ctrl().modify(|w| {
+            // With parity, M adds the parity bit to the eight data bits.
+            w.set_m(nine_data_bits || parity_mode.is_some());
+            w.set_pe(parity_mode.is_some());
+            w.set_pt(parity_mode.unwrap_or(false));
+        })
+    });
+    Ok(())
+}
+
 /// Run `f` with the transmitter and receiver disabled, as BAUD and the CTRL
 /// frame-format bits require, after the last queued character has been sent.
 /// Characters already in the RX FIFO are kept.
@@ -917,6 +948,7 @@ impl<M: Mode> Drop for LpuartRx<'_, M> {
         cortex_m::interrupt::free(|_| {
             self.info.regs().ctrl().modify(|w| {
                 w.set_rie(false); // RX interrupt
+                w.set_ilie(false); // Idle line interrupt
                 w.set_orie(false); // Overrun interrupt
                 w.set_peie(false); // Parity error interrupt
                 w.set_feie(false); // Framing error interrupt
@@ -1037,16 +1069,7 @@ impl<'a, M: Mode> Lpuart<'a, M> {
     /// the rate unchanged, if the functional clock cannot produce `baudrate_bps`
     /// within 3%.
     pub fn set_baudrate(&mut self, baudrate_bps: u32) -> Result<(), Error> {
-        let info = self.tx.info;
-        let (osr, sbr) = calculate_baudrate(baudrate_bps, self.tx.state.clock_hz.load(Ordering::Relaxed))?;
-        with_transceiver_disabled(info, || {
-            info.regs().baud().modify(|w| {
-                w.set_osr((osr - 1).into());
-                w.set_sbr(sbr);
-                w.set_bothedge(osr > 3 && osr < 8);
-            })
-        });
-        Ok(())
+        set_baudrate(self.tx.info, self.tx.state, baudrate_bps)
     }
 
     /// Change the parity: `None` disables it, `Some(false)` selects even
@@ -1056,21 +1079,18 @@ impl<'a, M: Mode> Lpuart<'a, M> {
     /// with [`Error::InvalidArgument`], leaving the frame unchanged, when the
     /// frame has nine data bits, since parity would need a tenth bit.
     pub fn set_parity(&mut self, parity_mode: Option<bool>) -> Result<(), Error> {
-        let info = self.tx.info;
-        let ctrl = info.regs().ctrl().read();
-        let nine_data_bits = ctrl.m() && !ctrl.pe();
-        if nine_data_bits && parity_mode.is_some() {
-            return Err(Error::InvalidArgument);
+        set_parity(self.tx.info, parity_mode)
+    }
+
+    /// Rejoin a transmitter and receiver split from the same LPUART.
+    ///
+    /// Returns the halves unchanged if they belong to different LPUARTs.
+    pub fn join(tx: LpuartTx<'a, M>, rx: LpuartRx<'a, M>) -> Result<Self, (LpuartTx<'a, M>, LpuartRx<'a, M>)> {
+        if core::ptr::eq(tx.info, rx.info) {
+            Ok(Self { tx, rx })
+        } else {
+            Err((tx, rx))
         }
-        with_transceiver_disabled(info, || {
-            info.regs().ctrl().modify(|w| {
-                // With parity, M adds the parity bit to the eight data bits.
-                w.set_m(nine_data_bits || parity_mode.is_some());
-                w.set_pe(parity_mode.is_some());
-                w.set_pt(parity_mode.unwrap_or(false));
-            })
-        });
-        Ok(())
     }
 
     /// Split the Lpuart into a transmitter and receiver
@@ -1085,6 +1105,19 @@ impl<'a, M: Mode> Lpuart<'a, M> {
 }
 
 impl<'a, M: Mode> LpuartTx<'a, M> {
+    /// Change the baud rate of the whole LPUART, as [`Lpuart::set_baudrate`]
+    /// does: the transmitter and receiver share it, so this changes the
+    /// other half's rate too.
+    pub fn set_baudrate(&mut self, baudrate_bps: u32) -> Result<(), Error> {
+        set_baudrate(self.info, self.state, baudrate_bps)
+    }
+
+    /// Change the parity of the whole LPUART, as [`Lpuart::set_parity`]
+    /// does: the transmitter and receiver share it, so this changes the
+    /// other half's frame too.
+    pub fn set_parity(&mut self, parity_mode: Option<bool>) -> Result<(), Error> {
+        set_parity(self.info, parity_mode)
+    }
     fn new_inner<T: Instance>(
         tx_pin: Peri<'a, AnyPin>,
         cts_pin: Option<Peri<'a, AnyPin>>,
@@ -1105,6 +1138,19 @@ impl<'a, M: Mode> LpuartTx<'a, M> {
 }
 
 impl<'a, M: Mode> LpuartRx<'a, M> {
+    /// Change the baud rate of the whole LPUART, as [`Lpuart::set_baudrate`]
+    /// does: the transmitter and receiver share it, so this changes the
+    /// other half's rate too.
+    pub fn set_baudrate(&mut self, baudrate_bps: u32) -> Result<(), Error> {
+        set_baudrate(self.info, self.state, baudrate_bps)
+    }
+
+    /// Change the parity of the whole LPUART, as [`Lpuart::set_parity`]
+    /// does: the transmitter and receiver share it, so this changes the
+    /// other half's frame too.
+    pub fn set_parity(&mut self, parity_mode: Option<bool>) -> Result<(), Error> {
+        set_parity(self.info, parity_mode)
+    }
     /// A receiver without its own pin, listening on TXD in single-wire mode.
     fn new_inner_single_wire<T: Instance>(mode: M, _wg: Option<WakeGuard>) -> Self {
         T::state().tx_rx_refmask.set_active(TxRxRef::Rx);

@@ -7,6 +7,10 @@ use core::sync::atomic::{Ordering, fence};
 use embassy_embedded_hal::SetConfig;
 use embassy_hal_internal::Peri;
 pub use embedded_hal_1::spi::{MODE_0, MODE_1, MODE_2, MODE_3, Mode, Phase, Polarity};
+#[cfg(feature = "_mcxn")]
+use nxp_pac::lpspi::NTcr as Tcr;
+#[cfg(not(feature = "_mcxn"))]
+use nxp_pac::lpspi::Tcr;
 use nxp_pac::lpspi::{Pcspol, Pincfg, Prescale};
 
 use super::Dma;
@@ -165,6 +169,15 @@ pub struct Spi<'d, M: IoMode> {
     _wg: Option<WakeGuard>,
     #[cfg(feature = "_mcxn")]
     _flexcomm: crate::clocks::periph_helpers::FlexcommOwner,
+    /// The hardware chip select: its `PCSn` index and pad.
+    pcs: Option<(u8, Peri<'d, AnyPin>)>,
+    /// A transfer holding the hardware chip select is in progress.
+    pcs_active: bool,
+    /// Keep the chip select asserted across operations ([`SpiDevice`]
+    /// transactions).
+    ///
+    /// [`SpiDevice`]: embedded_hal_1::spi::SpiDevice
+    pcs_hold: bool,
     _phantom: PhantomData<&'d mut M>,
 }
 
@@ -220,6 +233,9 @@ impl<'d, M: IoMode> Spi<'d, M> {
             _wg: parts.wake_guard,
             #[cfg(feature = "_mcxn")]
             _flexcomm: flexcomm,
+            pcs: None,
+            pcs_active: false,
+            pcs_hold: false,
             _phantom: PhantomData,
         };
 
@@ -287,6 +303,96 @@ impl<'d, M: IoMode> Spi<'d, M> {
 }
 
 impl<'d, M: IoMode> Spi<'d, M> {
+    /// Drive `pin`, the instance's `PCSn`, as a hardware chip select: it is
+    /// asserted (low) for each read, write or transfer, and across all the
+    /// operations of an [`SpiDevice`] transaction.
+    ///
+    /// Panics if `pin` belongs to another LPSPI.
+    ///
+    /// [`SpiDevice`]: embedded_hal_1::spi::SpiDevice
+    fn attach_pcs<T: Instance>(&mut self, index: u8, pin: Peri<'d, AnyPin>) {
+        assert!(
+            core::ptr::eq(T::info(), self.info),
+            "the chip-select pin belongs to another LPSPI"
+        );
+        self.pcs = Some((index, pin));
+    }
+
+    /// Use `pin` (`PCS0`) as a hardware chip select; see
+    /// [`Spi::with_pcs1`] for the behaviour.
+    pub fn with_pcs0<T: Instance>(mut self, pin: Peri<'d, impl super::Pcs0Pin<T> + 'd>) -> Self {
+        pin.mux();
+        self.attach_pcs::<T>(0, pin.into());
+        self
+    }
+
+    /// Use `pin` (`PCS1`) as a hardware chip select. It is asserted (low)
+    /// from the first frame of each read, write or transfer until the last
+    /// has shifted out, and across all the operations of an [`SpiDevice`]
+    /// transaction.
+    ///
+    /// Panics if `pin` belongs to another LPSPI.
+    ///
+    /// [`SpiDevice`]: embedded_hal_1::spi::SpiDevice
+    pub fn with_pcs1<T: Instance>(mut self, pin: Peri<'d, impl super::Pcs1Pin<T> + 'd>) -> Self {
+        pin.mux();
+        self.attach_pcs::<T>(1, pin.into());
+        self
+    }
+
+    /// Use `pin` (`PCS2`) as a hardware chip select; see [`Spi::with_pcs1`].
+    pub fn with_pcs2<T: Instance>(mut self, pin: Peri<'d, impl super::Pcs2Pin<T> + 'd>) -> Self {
+        pin.mux();
+        self.attach_pcs::<T>(2, pin.into());
+        self
+    }
+
+    /// Use `pin` (`PCS3`) as a hardware chip select; see [`Spi::with_pcs1`].
+    pub fn with_pcs3<T: Instance>(mut self, pin: Peri<'d, impl super::Pcs3Pin<T> + 'd>) -> Self {
+        pin.mux();
+        self.attach_pcs::<T>(3, pin.into());
+        self
+    }
+
+    /// Queue a TCR command. With a hardware chip select, the first command of
+    /// a transfer asserts it (`CONT`) and later ones continue it (`CONTC`),
+    /// so it stays asserted between frames. Reading TCR returns the command
+    /// in effect, not the last one queued, so every command spells out
+    /// `PCS`, `CONT` and `CONTC` rather than carrying them over.
+    fn modify_tcr(&mut self, f: impl FnOnce(&mut Tcr)) {
+        let pcs = self.pcs.as_ref().map(|(index, _)| *index);
+        let continuing = self.pcs_active;
+        self.info.regs().tcr().modify(|w| {
+            f(w);
+            if let Some(index) = pcs {
+                w.set_pcs(nxp_pac::lpspi::Pcs::from_bits(index));
+                w.set_cont(true);
+                w.set_contc(continuing);
+            }
+        });
+        self.pcs_active = pcs.is_some();
+    }
+
+    /// Queue the command that releases the hardware chip select once the
+    /// frames ahead of it have shifted out, unless a transaction holds it.
+    fn pcs_end(&mut self) {
+        if let Some((index, _)) = &self.pcs
+            && self.pcs_active
+            && !self.pcs_hold
+        {
+            let index = *index;
+            // TCF sets again once the chip select releases, which is what a
+            // flush then waits for.
+            self.info.regs().sr().write(|w| w.set_tcf(true));
+            self.info.regs().tcr().modify(|w| {
+                w.set_pcs(nxp_pac::lpspi::Pcs::from_bits(index));
+                w.set_cont(false);
+                w.set_contc(false);
+            });
+            self.pcs_active = false;
+        }
+    }
+
     fn check_status(&mut self) -> Result<(), IoError> {
         let status = self.info.regs().sr().read();
 
@@ -310,7 +416,7 @@ impl<'d, M: IoMode> Spi<'d, M> {
         }
 
         // Queue zero-valued transmit frames through TDR to generate the receive clocks.
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(false);
         });
@@ -326,7 +432,7 @@ impl<'d, M: IoMode> Spi<'d, M> {
             *word = self.info.regs().rdr().read().data() as u8;
         }
 
-        Ok(())
+        self.blocking_flush()
     }
 
     /// Write data to Spi blocking execution until done.
@@ -335,7 +441,7 @@ impl<'d, M: IoMode> Spi<'d, M> {
             return Ok(());
         }
 
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(true);
         });
@@ -360,7 +466,7 @@ impl<'d, M: IoMode> Spi<'d, M> {
         let (read_common, read_tail) = read.split_at_mut(common);
         let (write_common, write_tail) = write.split_at(common);
 
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(false);
         });
@@ -392,7 +498,7 @@ impl<'d, M: IoMode> Spi<'d, M> {
         if !write_tail.is_empty() {
             while self.info.regs().fsr().read().txcount() >= LPSPI_FIFO_SIZE {}
             self.check_status()?;
-            self.info.regs().tcr().modify(|w| w.set_rxmsk(true));
+            self.modify_tcr(|w| w.set_rxmsk(true));
 
             for wb in write_tail {
                 while self.info.regs().fsr().read().txcount() >= LPSPI_FIFO_SIZE {}
@@ -410,7 +516,7 @@ impl<'d, M: IoMode> Spi<'d, M> {
             return Ok(());
         }
 
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(false);
         });
@@ -432,6 +538,7 @@ impl<'d, M: IoMode> Spi<'d, M> {
 
     /// Block execution until Spi is done.
     pub fn blocking_flush(&mut self) -> Result<(), IoError> {
+        self.pcs_end();
         while self.info.regs().sr().read().mbf() {}
         self.check_status()
     }
@@ -923,6 +1030,7 @@ where
 
     /// Async flush.
     pub async fn async_flush(&mut self) -> Result<(), IoError> {
+        self.pcs_end();
         self.info
             .wait_cell()
             .wait_for(|| {
@@ -941,7 +1049,7 @@ impl<'d> AsyncEngine for Spi<'d, Async> {
         }
 
         // Queue zero-valued transmit frames through TDR to generate the receive clocks.
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(false);
         });
@@ -978,7 +1086,7 @@ impl<'d> AsyncEngine for Spi<'d, Async> {
             *word = self.info.regs().rdr().read().data() as u8;
         }
 
-        Ok(())
+        self.async_flush().await
     }
 
     async fn async_write_internal(&mut self, data: &[u8]) -> Result<(), IoError> {
@@ -986,7 +1094,7 @@ impl<'d> AsyncEngine for Spi<'d, Async> {
             return Ok(());
         }
 
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(true);
         });
@@ -1022,7 +1130,7 @@ impl<'d> AsyncEngine for Spi<'d, Async> {
         let (read_common, read_tail) = read.split_at_mut(common);
         let (write_common, write_tail) = write.split_at(common);
 
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(false);
         });
@@ -1104,7 +1212,7 @@ impl<'d> AsyncEngine for Spi<'d, Async> {
                 .await
                 .map_err(|_| IoError::Other)?;
             self.check_status()?;
-            self.info.regs().tcr().modify(|w| w.set_rxmsk(true));
+            self.modify_tcr(|w| w.set_rxmsk(true));
 
             for wb in write_tail {
                 self.info
@@ -1131,7 +1239,7 @@ impl<'d> AsyncEngine for Spi<'d, Async> {
             return Ok(());
         }
 
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(false);
         });
@@ -1170,7 +1278,7 @@ impl<'d> AsyncEngine for Spi<'d, Dma<'d>> {
             return Ok(());
         }
 
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(false);
         });
@@ -1186,7 +1294,7 @@ impl<'d> AsyncEngine for Spi<'d, Dma<'d>> {
             self.read_dma_chunk(chunk).await?;
         }
 
-        Ok(())
+        self.async_flush().await
     }
 
     async fn async_write_internal(&mut self, data: &[u8]) -> Result<(), IoError> {
@@ -1194,7 +1302,7 @@ impl<'d> AsyncEngine for Spi<'d, Dma<'d>> {
             return Ok(());
         }
 
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(true);
         });
@@ -1221,7 +1329,7 @@ impl<'d> AsyncEngine for Spi<'d, Dma<'d>> {
         let (read_common, read_tail) = read.split_at_mut(common);
         let (write_common, write_tail) = write.split_at(common);
 
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(false);
         });
@@ -1256,7 +1364,7 @@ impl<'d> AsyncEngine for Spi<'d, Dma<'d>> {
                 .await
                 .map_err(|_| IoError::Other)?;
             self.check_status()?;
-            self.info.regs().tcr().modify(|w| w.set_rxmsk(true));
+            self.modify_tcr(|w| w.set_rxmsk(true));
 
             for write_chunk in write_tail.chunks(DMA_MAX_TRANSFER_SIZE) {
                 self.write_dma_chunk(write_chunk).await?;
@@ -1273,7 +1381,7 @@ impl<'d> AsyncEngine for Spi<'d, Dma<'d>> {
             return Ok(());
         }
 
-        self.info.regs().tcr().modify(|w| {
+        self.modify_tcr(|w| {
             w.set_txmsk(false);
             w.set_rxmsk(false);
         });
@@ -1406,6 +1514,68 @@ where
 
     async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
         self.async_transfer_in_place(words).await
+    }
+}
+
+/// With a hardware chip select ([`Spi::with_pcs1`] and the like), a
+/// transaction holds it asserted across its operations. Without one, the
+/// operations run on the bus with no chip select. `DelayNs` operations wait
+/// with the chip select asserted.
+impl<'d, M: IoMode> embedded_hal_1::spi::SpiDevice<u8> for Spi<'d, M> {
+    fn transaction(&mut self, operations: &mut [embedded_hal_1::spi::Operation<'_, u8>]) -> Result<(), Self::Error> {
+        use embedded_hal_1::spi::Operation;
+        self.pcs_hold = true;
+        let mut result = Ok(());
+        for op in operations {
+            result = match op {
+                Operation::Read(buf) => self.blocking_read(buf),
+                Operation::Write(buf) => self.blocking_write(buf),
+                Operation::Transfer(read, write) => self.blocking_transfer(read, write),
+                Operation::TransferInPlace(buf) => self.blocking_transfer_in_place(buf),
+                Operation::DelayNs(ns) => {
+                    embassy_time::block_for(embassy_time::Duration::from_nanos(*ns as u64));
+                    Ok(())
+                }
+            };
+            if result.is_err() {
+                break;
+            }
+        }
+        self.pcs_hold = false;
+        let flushed = self.blocking_flush();
+        result.and(flushed)
+    }
+}
+
+impl<'d, M: AsyncMode> embedded_hal_async::spi::SpiDevice<u8> for Spi<'d, M>
+where
+    Spi<'d, M>: AsyncEngine,
+{
+    async fn transaction(
+        &mut self,
+        operations: &mut [embedded_hal_1::spi::Operation<'_, u8>],
+    ) -> Result<(), Self::Error> {
+        use embedded_hal_1::spi::Operation;
+        self.pcs_hold = true;
+        let mut result = Ok(());
+        for op in operations {
+            result = match op {
+                Operation::Read(buf) => self.async_read(buf).await,
+                Operation::Write(buf) => self.async_write(buf).await,
+                Operation::Transfer(read, write) => self.async_transfer(read, write).await,
+                Operation::TransferInPlace(buf) => self.async_transfer_in_place(buf).await,
+                Operation::DelayNs(ns) => {
+                    embassy_time::Timer::after_nanos(*ns as u64).await;
+                    Ok(())
+                }
+            };
+            if result.is_err() {
+                break;
+            }
+        }
+        self.pcs_hold = false;
+        let flushed = self.async_flush().await;
+        result.and(flushed)
     }
 }
 

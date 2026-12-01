@@ -5,16 +5,26 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+default = ["time-ostimer"]
+## OSTIMER0 as the time driver.
+time-ostimer = ["embassy-mcxa/time-driver-ostimer"]
+## LPTMR0 and LPTMR1 as the time driver (build `time_driver_lptmr` with
+## `--no-default-features --features time-lptmr`).
+time-lptmr = ["embassy-mcxa/time-driver-lptmr"]
+
 [dependencies]
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = { version = "0.7", features = ["set-sp", "set-vtor"] }
+crc = "3.4.0"
 defmt = "1.0"
 defmt-rtt = "1.0"
 embassy-futures = { version = "0.1.2", path = "../../embassy-futures" }
 embassy-embedded-hal = { version = "0.6.0", path = "../../embassy-embedded-hal" }
 embassy-executor = { version = "0.10.0", path = "../../embassy-executor", default-features = false, features = ["platform-cortex-m", "executor-thread", "defmt"] }
-embassy-mcxa = { version = "0.1.0", path = "../../embassy-mcxa", default-features = false, features = ["mcxn947", "time-driver-ostimer", "defmt", "unstable-pac"] }
+embassy-mcxa = { version = "0.1.0", path = "../../embassy-mcxa", default-features = false, features = ["mcxn947", "memory-x", "defmt", "unstable-pac"] }
 embedded-hal = "1.0.0"
+embedded-hal-async = "1.0.0"
 embedded-io-async = "0.7.0"
 embedded-storage = "0.3.1"
 embassy-time = { version = "0.5.1", path = "../../embassy-time", features = ["defmt", "defmt-timestamp-uptime"] }

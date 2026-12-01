@@ -6,8 +6,8 @@
 //! after offset and gain calibration.
 //!
 //! The three pins are not connected on the board, so the test reads them
-//! once with their internal pull-ups and once with pull-downs: the readings
-//! show which pad each channel converts. VDD_BAT and VDD_ANA are 3.3 V on
+//! once with their internal pull-ups and once with pull-downs (set through
+//! the ADC commands): the readings show which pad each channel converts. VDD_BAT and VDD_ANA are 3.3 V on
 //! the board, and VDD_CORE is 1.2 V at 150 MHz.
 
 #![no_std]
@@ -19,6 +19,7 @@ use embassy_mcxa as hal;
 use embassy_time::{Instant, Timer};
 use hal::adc::{self, Adc, AnyAdcPin, Command, CommandConfig, CommandId, Conversion, ReferenceVoltage, Trigger};
 use hal::clocks::periph_helpers::{AdcClockSel, Div8};
+use hal::gpio::Pull;
 use hal::pac::adc::{CalAvgs, Sts};
 use hal::{bind_interrupts, peripherals};
 use panic_probe as _;
@@ -34,27 +35,6 @@ fn check(ok: bool, what: &str, pass: &mut u32, fail: &mut u32) {
     } else {
         *fail += 1;
         defmt::error!("FAIL {}", what);
-    }
-}
-
-/// `PORT4 PCRn`, for the pull settings of pads the ADC owns.
-fn port4_pcr(pin: u32) -> *mut u32 {
-    (0x4011_A000 + 0x80 + 4 * pin) as *mut u32
-}
-
-/// Set the pad's pull: `Some(true)` up, `Some(false)` down, `None` off.
-fn set_pull(pin: u32, pull: Option<bool>) {
-    let pcr = port4_pcr(pin);
-    // SAFETY: PORT4 PCRn is a valid register; only PE (bit 1) and PS
-    // (bit 0) change, on pads whose function the ADC driver set.
-    unsafe {
-        let v = pcr.read_volatile() & !0b11;
-        let bits = match pull {
-            Some(true) => 0b11,
-            Some(false) => 0b10,
-            None => 0,
-        };
-        pcr.write_volatile(v | bits);
     }
 }
 
@@ -90,9 +70,9 @@ async fn main(_spawner: Spawner) {
         ..Default::default()
     };
     let commands = [
-        Command::new_single(p.P4_13, cmd(Some(CommandId::Cmd2))),
-        Command::new_single(p.P4_16, cmd(Some(CommandId::Cmd3))),
-        Command::new_single(p.P4_17, cmd(Some(CommandId::Cmd4))),
+        Command::new_single(p.P4_13, cmd(Some(CommandId::Cmd2))).with_pull(Pull::Up),
+        Command::new_single(p.P4_16, cmd(Some(CommandId::Cmd3))).with_pull(Pull::Up),
+        Command::new_single(p.P4_17, cmd(Some(CommandId::Cmd4))).with_pull(Pull::Up),
         Command::new_single(AnyAdcPin::vbat_div4(), cmd(Some(CommandId::Cmd5))),
         Command::new_single(AnyAdcPin::vdd_core_div4(), cmd(None)),
     ];
@@ -113,10 +93,16 @@ async fn main(_spawner: Spawner) {
     defmt::info!("calibration: {} us", start.elapsed().as_micros());
     check(true, "offset and gain calibration complete", &mut pass, &mut fail);
 
-    let pins = [("P4_13 (B5)", 13), ("P4_16 (A6)", 16), ("P4_17 (B6)", 17)];
+    let pins = [
+        ("P4_13 (B5)", CommandId::Cmd1),
+        ("P4_16 (A6)", CommandId::Cmd2),
+        ("P4_17 (B6)", CommandId::Cmd3),
+    ];
     for (pull, name) in [(true, "pull-up"), (false, "pull-down")] {
-        for (_, pin) in pins {
-            set_pull(pin, Some(pull));
+        if !pull {
+            for (_, command) in pins {
+                adc.set_pull(command, Pull::Down).unwrap();
+            }
         }
         let (results, us) = convert(&mut adc).await;
         defmt::info!("{} conversion of 5 channels: {} us", name, us);
@@ -159,9 +145,15 @@ async fn main(_spawner: Spawner) {
             &mut fail,
         );
     }
-    for (_, pin) in pins {
-        set_pull(pin, None);
+    for (_, command) in pins {
+        adc.set_pull(command, Pull::Disabled).unwrap();
     }
+    check(
+        adc.set_pull(CommandId::Cmd6, Pull::Up) == Err(adc::Error::InvalidConfig),
+        "set_pull rejects a command the ADC does not have",
+        &mut pass,
+        &mut fail,
+    );
 
     check(
         adc.try_get_conversion() == Err(adc::Error::FifoEmpty),

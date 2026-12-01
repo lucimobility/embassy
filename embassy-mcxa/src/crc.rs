@@ -4,8 +4,11 @@ use core::marker::PhantomData;
 
 use embassy_hal_internal::{Peri, PeripheralType};
 
+use crate::clocks::Gate;
+#[cfg(not(feature = "_mcxn"))]
+use crate::clocks::enable_and_reset;
+#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::NoConfig;
-use crate::clocks::{Gate, enable_and_reset};
 use crate::pac;
 use crate::pac::crc::{Tot, Tot as Totr};
 
@@ -18,7 +21,11 @@ pub struct Crc<'d, M> {
 impl<'d, M: Mode> Crc<'d, M> {
     fn new_inner<T: Instance>(_peri: Peri<'d, T>) -> Self {
         // NoConfig? No WakeGuard!
-        _ = unsafe { enable_and_reset::<T>(&NoConfig) };
+        #[cfg(not(feature = "_mcxn"))]
+        let _ = unsafe { enable_and_reset::<T>(&NoConfig) };
+        // SAFETY: the caller holds `Peri<T>` exclusively.
+        #[cfg(feature = "_mcxn")]
+        let _ = unsafe { T::initialize() };
 
         Crc {
             info: T::info(),
@@ -348,8 +355,15 @@ fn write_u8(regs: crate::pac::crc::Crc, word: u8) {
     regs.data8().write(|w| *w = word);
 }
 
+#[cfg(not(feature = "_mcxn"))]
 fn read_u8(regs: crate::pac::crc::Crc) -> u8 {
     regs.data8().read()
+}
+
+// MCXN's narrow DATA views are write-only; results are read as a word.
+#[cfg(feature = "_mcxn")]
+fn read_u8(regs: crate::pac::crc::Crc) -> u8 {
+    regs.data32().read() as u8
 }
 
 fn write_u16(regs: crate::pac::crc::Crc, word: u16) {
@@ -363,7 +377,11 @@ fn read_u16(regs: crate::pac::crc::Crc) -> u16 {
     if matches!(ctrl.totr(), Totr::BytsTrnps | Totr::BytsBtsTrnps) {
         (regs.data32().read() >> 16) as u16
     } else {
-        regs.data16().read()
+        #[cfg(not(feature = "_mcxn"))]
+        let low = regs.data16().read();
+        #[cfg(feature = "_mcxn")]
+        let low = regs.data32().read() as u16;
+        low
     }
 }
 
@@ -745,7 +763,16 @@ impl From<Complement> for bool {
     }
 }
 
-pub(crate) trait SealedInstance: Gate<MrccPeriphConfig = NoConfig> {
+#[cfg(not(feature = "_mcxn"))]
+pub(crate) trait InstanceGate: Gate<MrccPeriphConfig = NoConfig> {}
+#[cfg(not(feature = "_mcxn"))]
+impl<T: Gate<MrccPeriphConfig = NoConfig>> InstanceGate for T {}
+#[cfg(feature = "_mcxn")]
+pub(crate) trait InstanceGate: Gate {}
+#[cfg(feature = "_mcxn")]
+impl<T: Gate> InstanceGate for T {}
+
+pub(crate) trait SealedInstance: InstanceGate {
     fn info() -> &'static Info;
 }
 

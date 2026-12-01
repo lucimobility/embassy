@@ -43,12 +43,15 @@ pub mod aoi;
 pub mod cdog;
 #[cfg(any(mcxa_mrcc5xx, mcxa_mrcc2xx))]
 pub mod clkout; // TODO: Add dummy driver to metadata
+#[cfg(mcxn_clkout)]
+#[path = "clkout/mcxn.rs"]
+pub mod clkout;
 #[cfg(any(mcxa_mrcc5xx, mcxa_mrcc2xx, feature = "_mcxn"))]
 pub mod clocks;
 #[cfg(any(mcxa_cmp, mcx_n_cmp))]
 pub mod cmp;
 pub mod config;
-#[cfg(mcxa_crc)]
+#[cfg(any(mcxa_crc, mcx_n_crc))]
 pub mod crc;
 #[cfg(any(mcxa_ctimer, mcx_n_ctimer))]
 pub mod ctimer;
@@ -58,6 +61,8 @@ pub mod dac;
 pub mod dma;
 #[cfg(mcxa_eim)]
 pub mod eim;
+#[cfg(feature = "_mcxn")]
+pub mod els;
 #[cfg(mcxa_erm)]
 pub mod erm;
 #[cfg(feature = "executor-platform")]
@@ -66,7 +71,7 @@ pub mod executor;
 pub mod flexcan;
 #[cfg(any(mcxa_flexspi, mcx_n_flexspi))]
 pub mod flexspi;
-#[cfg(mcxa_freqme)]
+#[cfg(any(mcxa_freqme, mcx_n_freqme))]
 pub mod freqme;
 #[cfg(mcxa_gdet)]
 pub mod gdet;
@@ -82,10 +87,14 @@ pub mod i3c;
 pub mod inputmux;
 #[cfg(mcxa_lptmr)]
 pub mod lptmr;
+#[cfg(all(feature = "_mcxn", time_driver_lptmr))]
+mod lptmr_time_driver_mcxn;
 #[cfg(any(mcxa_lpuart, mcx_n_lpuart))]
 pub mod lpuart;
 #[cfg(mcxa_mbc)]
 pub mod mbc;
+#[cfg(mcx_n_opamp)]
+pub mod opamp;
 #[cfg(all(any(mcxa_ostimer, mcx_n_ostimer), time_driver_ostimer))]
 pub mod ostimer;
 pub mod perf_counters;
@@ -103,10 +112,8 @@ pub mod sgi;
 pub mod spi;
 #[cfg(mcxa_trng)]
 pub mod trng;
-#[cfg(feature = "_mcxn")]
-pub mod els;
-#[cfg(mcx_n_opamp)]
-pub mod opamp;
+#[cfg(mcx_n_vref)]
+pub mod vref;
 #[cfg(any(mcxa_wwdt, mcx_n_wwdt))]
 pub mod wwdt;
 
@@ -145,8 +152,10 @@ compile_error!("Select at most one explicit time driver: time-driver-ostimer or 
 pub(crate) fn init_time_driver(priority: interrupt::Priority) {
     #[cfg(time_driver_ostimer)]
     ostimer::init(priority);
-    #[cfg(time_driver_lptmr)]
+    #[cfg(all(time_driver_lptmr, not(feature = "_mcxn")))]
     lptmr::time_driver::init(priority);
+    #[cfg(all(time_driver_lptmr, feature = "_mcxn"))]
+    lptmr_time_driver_mcxn::init(priority);
     #[cfg(not(any(time_driver_ostimer, time_driver_lptmr)))]
     let _ = priority;
 }

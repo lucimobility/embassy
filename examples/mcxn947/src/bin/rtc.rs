@@ -9,6 +9,9 @@
 //! - An alarm two seconds ahead must complete through the `RTC` interrupt.
 //! - P5_3, read back through its input buffer, must toggle at 32.768 kHz.
 //! - With FRO16K selected instead, the seconds follow FRO16K's (looser) rate.
+//!
+//! It starts with FRO16K's outputs gated, as after a VBAT power-on: the RTC's
+//! register interface needs `clk_16k[3]`, which `Rtc::new` enables.
 
 #![no_std]
 #![no_main]
@@ -97,12 +100,24 @@ async fn main(_spawner: Spawner) {
     core.DCB.enable_trace();
     core.DWT.enable_cycle_counter();
 
+    // Start from FRO16K's reset output gates. VBAT keeps FROCLKE across
+    // resets, so without this an earlier run's gates would hide whether
+    // `Rtc::new` enables the ones the RTC needs.
+    hal::pac::VBAT0.froclke().write(|w| w.set_clke(0));
+
     let rtc_config = Config::default()
         .with_clksel(ClkSel::Clk32768)
         .with_clkout(Clkout::Main);
     let r = Rtc::new_with_clkout(p.RTC0, Irqs, p.P5_3, rtc_config);
     check(r.is_ok(), "RTC on OSC32K with RTC_CLKOUT", &mut pass, &mut fail);
     let (mut rtc, time) = r.unwrap();
+    let clke = hal::pac::VBAT0.froclke().read().clke();
+    check(
+        clke & 0b1001 == 0b1001,
+        "Rtc::new gates on clk_16k[0] and clk_16k[3]",
+        &mut pass,
+        &mut fail,
+    );
 
     let set = DateTime {
         year: 2026,

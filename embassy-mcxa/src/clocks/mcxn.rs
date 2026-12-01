@@ -341,6 +341,20 @@ static CLOCKS: critical_section::Mutex<RefCell<Option<Clocks>>> = critical_secti
 
 // A finite polling budget, not a wall-clock timeout or an Embassy timer. No
 // initialized timer is available while switching the clocks that feed it.
+/// FIRC's frequency, which is `fro_hf`, in every MCXN clock profile.
+#[cfg(mcxn_clkout)]
+pub(crate) const FIRC_48M_HZ: u32 = pll::FIRC_48M_HZ;
+
+/// CLKOUT's frequency limit at `voltage` (RM 33.2); mid drive's when unknown.
+#[cfg(mcxn_clkout)]
+pub(crate) fn clkout_max_hz(voltage: Option<CoreVoltage>) -> u32 {
+    match voltage {
+        Some(CoreVoltage::Over) => 100_000_000,
+        Some(CoreVoltage::Normal) => 64_000_000,
+        Some(CoreVoltage::Mid) | None => 32_000_000,
+    }
+}
+
 pub(crate) fn wait(phase: ClockPhase, mut ready: impl FnMut() -> bool) -> Result<(), ClockError> {
     for _ in 0..1_000_000 {
         if ready() {
@@ -1211,6 +1225,87 @@ pub mod periph_helpers {
         let output = if index < 2 { 1 << 1 } else { 1 << 2 };
         vbat.froclke().modify(|w| w.set_clke(w.clke() | output));
         Ok(16_384)
+    }
+
+    /// A FREQME input, through INPUTMUX `FREQMEAS_REF` or `FREQMEAS_TAR`.
+    #[cfg(mcx_n_freqme)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[non_exhaustive]
+    pub enum FreqmeClockSel {
+        /// `clk_in`: the SOSC crystal or external clock. Requires
+        /// [`ClocksConfig::sosc`](super::config::ClocksConfig::sosc).
+        ClkIn,
+        /// FRO 12 MHz.
+        Fro12m,
+        /// The 32.768 kHz crystal. Requires
+        /// [`ClocksConfig::osc32k`](super::config::ClocksConfig::osc32k).
+        Osc32k,
+        /// The CPU and system clock.
+        SystemClk,
+    }
+
+    /// The signal FREQME measures; the same inputs as the reference.
+    #[cfg(mcx_n_freqme)]
+    pub type FreqmeTargetClockSel = FreqmeClockSel;
+
+    #[cfg(mcx_n_freqme)]
+    impl FreqmeClockSel {
+        fn selector(self) -> u32 {
+            match self {
+                Self::ClkIn => 0,
+                Self::Fro12m => 1,
+                Self::Osc32k => 4,
+                Self::SystemClk => 5,
+            }
+        }
+
+        fn frequency(self) -> Result<u32, ClockError> {
+            super::with_clocks(|c| match self {
+                Self::ClkIn => c.clk_in.map(|c| c.frequency),
+                Self::Fro12m => Some(12_000_000),
+                Self::Osc32k => c.osc32k.map(|c| c.frequency),
+                Self::SystemClk => Some(c.cpu_system_clk.frequency),
+            })
+            .flatten()
+            .ok_or(ClockError::SourceDisabled)
+        }
+    }
+
+    /// Route FREQME's reference and target inputs, after checking that a
+    /// `scale` window of the nominal reference frequency fits the 31-bit
+    /// counter. Returns the reference frequency.
+    #[cfg(mcx_n_freqme)]
+    pub(crate) fn route_freqme(
+        reference: FreqmeClockSel,
+        target: FreqmeClockSel,
+        scale: crate::freqme::ReferenceScale,
+    ) -> Result<u32, ClockError> {
+        let reference_hz = reference.frequency()?;
+        let target_hz = target.frequency()?;
+        if !crate::freqme::window_fits(reference_hz, target_hz, scale) {
+            return Err(ClockError::InvalidConfig);
+        }
+        // CLOCK_CTRL[FRO12MHZ_ENA] passes FRO12M to the clock muxes,
+        // INPUTMUX's FREQME inputs among them.
+        if reference == FreqmeClockSel::Fro12m || target == FreqmeClockSel::Fro12m {
+            pac::SYSCON0.clock_ctrl().modify(|w| w.set_fro12mhz_ena(true));
+        }
+        // INPUTMUX's register clock is AHBCLKCTRL0[MUX]. Enable it without a
+        // reset: other INPUTMUX selections may be in use.
+        const MUX: u32 = 1 << 12;
+        let syscon = pac::SYSCON0;
+        syscon.ahbclkctrlset(0).write(|w| w.set_data(MUX));
+        wait(ClockPhase::PeripheralGate, || syscon.ahbclkctrl0().read().0 & MUX != 0)?;
+        // FREQMEAS_REF and FREQMEAS_TAR, at INPUTMUX offsets 0x180 and 0x184.
+        let base = pac::INPUTMUX0.as_ptr() as *mut u32;
+        // SAFETY: both are 32-bit read/write INPUTMUX registers that select
+        // only FREQME's inputs, which the caller owns.
+        unsafe {
+            base.byte_add(0x180).write_volatile(reference.selector());
+            base.byte_add(0x184).write_volatile(target.selector());
+        }
+        Ok(reference_hz)
     }
 
     /// Number of `LP_FLEXCOMMn` slots tracked for ownership.

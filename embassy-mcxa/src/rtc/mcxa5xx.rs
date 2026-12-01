@@ -566,6 +566,19 @@ impl<'a> Rtc<'a> {
         #[cfg(feature = "_mcxn")]
         <crate::peripherals::RTC0 as crate::clocks::Gate>::enable().map_err(|_| SetupError::ClockSetup)?;
 
+        // The RTC's register interface runs from `clk_16k[3]`: without it the
+        // first register access never completes and stalls the bus. The RTC
+        // core takes `clk_16k[0]` to accept its configuration, whichever
+        // clock `CTRL[CLK_SEL]` selects. Both outputs reset gated.
+        #[cfg(feature = "_mcxn")]
+        {
+            let vbat = pac::VBAT0;
+            if !vbat.froctla().read().fro_en() {
+                return Err(SetupError::ClockSetup);
+            }
+            vbat.froclke().modify(|w| w.set_clke(w.clke() | 0b1001));
+        }
+
         // The RTC is NOT gated by the MRCC, but the clock selected by
         // CTRL[CLK_SEL] must actually be running: the register block stays in
         // its resynchronizing state for as long as it is not (RM 38.3.1.2).

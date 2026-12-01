@@ -56,6 +56,10 @@ const IRQ_EVENT_COMMAND_DONE: u32 = 1 << 0;
 const IRQ_EVENT_COMMAND_GRANT: u32 = 1 << 1;
 const IRQ_EVENT_COMMAND_ERROR: u32 = 1 << 2;
 const IRQ_EVENT_TX_WATERMARK: u32 = 1 << 3;
+/// `STS1[IPCMDERRCODE]`, latched by the interrupt handler with
+/// [`IRQ_EVENT_COMMAND_ERROR`]: clearing `INTR[IPCMDERR]` also clears it.
+const IRQ_EVENT_ERROR_CODE_SHIFT: u32 = 8;
+const IRQ_EVENT_ERROR_CODE_MASK: u32 = 0xf << IRQ_EVENT_ERROR_CODE_SHIFT;
 
 pub mod lookup {
     const INSTRUCTIONS_PER_SEQUENCE: usize = 8;
@@ -326,7 +330,8 @@ impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
             clear_command_flags = true;
         }
         if status.ipcmderr() && inten.ipcmderren() {
-            pending_events |= IRQ_EVENT_COMMAND_ERROR;
+            let code = regs.sts1().read().ipcmderrcode().to_bits() as u32;
+            pending_events |= IRQ_EVENT_COMMAND_ERROR | (code << IRQ_EVENT_ERROR_CODE_SHIFT);
             clear_command_flags = true;
         }
         if status.iptxwe() && inten.iptxween() {
@@ -779,6 +784,10 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
             r.set_priority(0);
             r.set_prefetchen(true);
         });
+        // With MCR2[SAMEDEVICEEN] (set at reset) every device takes FLSHA1CRx,
+        // so a device other than A1 would be sized and timed from A1's
+        // registers. Each device uses its own.
+        self.info.regs.mcr2().modify(|r| r.set_samedeviceen(false));
         // The four devices (A1, A2, B1, B2: FLSHCR0[0..4]) share one serial
         // address space, allocated in that order by FLSHCR0[FLSHSZ], which
         // resets to 64 MB for each. Give the other devices no space, so this
@@ -1480,7 +1489,7 @@ impl<'d> InnerFlexSpi<'d, Async> {
     }
 
     async fn wait_for_command_completion_async(&mut self) -> Result<(), IoError> {
-        let timed_out = poll_fn(|cx| {
+        let outcome = poll_fn(|cx| {
             self.info.waker().register(cx.waker());
 
             self.info.regs.inten().write(|w| {
@@ -1496,17 +1505,18 @@ impl<'d> InnerFlexSpi<'d, Async> {
                 self.info
                     .pending_events()
                     .fetch_and(!IRQ_EVENT_COMMAND_GRANT, Ordering::AcqRel);
-                return Poll::Ready(true);
+                return Poll::Ready(Err(IoError::CommandGrantTimeout));
             }
 
-            if (pending_events & (IRQ_EVENT_COMMAND_DONE | IRQ_EVENT_COMMAND_ERROR)) != 0
-                || status.ipcmddone()
-                || status.ipcmderr()
-            {
+            if (pending_events & IRQ_EVENT_COMMAND_ERROR) != 0 || status.ipcmderr() {
+                return Poll::Ready(self.take_command_error(status.ipcmderr()));
+            }
+
+            if (pending_events & IRQ_EVENT_COMMAND_DONE) != 0 || status.ipcmddone() {
                 self.info
                     .pending_events()
-                    .fetch_and(!(IRQ_EVENT_COMMAND_DONE | IRQ_EVENT_COMMAND_ERROR), Ordering::AcqRel);
-                return Poll::Ready(false);
+                    .fetch_and(!IRQ_EVENT_COMMAND_DONE, Ordering::AcqRel);
+                return Poll::Ready(Ok(()));
             }
 
             Poll::Pending
@@ -1515,12 +1525,29 @@ impl<'d> InnerFlexSpi<'d, Async> {
 
         self.info.regs.inten().write(|_| {});
         self.wait_idle_async().await;
+        outcome
+    }
 
-        if timed_out {
-            return Err(IoError::CommandGrantTimeout);
-        }
-
-        self.wait_no_ip_error()
+    /// Consume a pending IP command error: the code the interrupt handler
+    /// latched, or, if `INTR[IPCMDERR]` is still set (`in_hardware`), the
+    /// code in `STS1`.
+    fn take_command_error(&self, in_hardware: bool) -> Result<(), IoError> {
+        let latched = self.info.pending_events().fetch_and(
+            !(IRQ_EVENT_COMMAND_DONE | IRQ_EVENT_COMMAND_ERROR | IRQ_EVENT_ERROR_CODE_MASK),
+            Ordering::AcqRel,
+        );
+        let code = if in_hardware {
+            let code = self.info.regs.sts1().read().ipcmderrcode();
+            self.info.regs.intr().write(|w| w.set_ipcmderr(true));
+            code
+        } else {
+            pac::flexspi::Ipcmderrcode::from_bits(
+                ((latched & IRQ_EVENT_ERROR_CODE_MASK) >> IRQ_EVENT_ERROR_CODE_SHIFT) as u8,
+            )
+        };
+        Err(IoError::Command {
+            error_code: code.into(),
+        })
     }
 
     fn wait_for_tx_watermark_async(&mut self) -> impl Future<Output = Result<(), IoError>> {
@@ -1547,13 +1574,7 @@ impl<'d> InnerFlexSpi<'d, Async> {
             }
 
             if (pending_events & IRQ_EVENT_COMMAND_ERROR) != 0 || status.ipcmderr() {
-                self.info
-                    .pending_events()
-                    .fetch_and(!IRQ_EVENT_COMMAND_ERROR, Ordering::AcqRel);
-                if status.ipcmderr() {
-                    self.info.regs.intr().write(|w| w.set_ipcmderr(true));
-                }
-                return Poll::Ready(self.wait_no_ip_error());
+                return Poll::Ready(self.take_command_error(status.ipcmderr()));
             }
 
             if (pending_events & IRQ_EVENT_TX_WATERMARK) != 0 || status.iptxwe() {

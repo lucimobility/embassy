@@ -28,6 +28,8 @@ async fn main(_spawner: Spawner) {
     let wwdt_config = hal::wwdt::Config {
         timeout: Duration::from_millis(1050),
         warning: Some(Duration::from_micros(4000)),
+        window: None,
+        action: hal::wwdt::TimeoutAction::Interrupt,
         clock: Default::default(),
     };
 

@@ -41,6 +41,8 @@ async fn main(_spawner: Spawner) {
     let config = Config {
         timeout: Duration::from_millis(1000),
         warning: None,
+        window: None,
+        action: hal::wwdt::TimeoutAction::Reset,
         clock: Default::default(),
     };
     let mut watchdog = Watchdog::new(p.WWDT0, Irqs, config).unwrap();

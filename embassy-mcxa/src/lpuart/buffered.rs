@@ -46,6 +46,9 @@ impl<'a> Lpuart<'a, Buffered> {
         cortex_m::interrupt::free(|_| {
             T::info().regs().ctrl().modify(|w| {
                 w.set_rie(true); // RX interrupt
+                // RDRF only asserts once the FIFO holds more than RXWATER
+                // words, so the idle-line interrupt drains a shorter tail.
+                w.set_ilie(true);
                 w.set_orie(true); // Overrun interrupt
                 w.set_peie(true); // Parity error interrupt
                 w.set_feie(true); // Framing error interrupt

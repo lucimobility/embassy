@@ -97,11 +97,13 @@ async fn main(_spawner: Spawner) {
     dump_mux("before Watchdog::new");
 
     // A long timeout keeps the counter well clear of expiry for the whole
-    // measurement, and `warning: Some(..)` selects interrupt mode rather than
-    // reset mode so a misconfiguration does not reboot the board mid-test.
+    // measurement, and interrupt mode rather than reset mode means a
+    // misconfiguration does not reboot the board mid-test.
     let cfg = hal::wwdt::Config {
         timeout: Duration::from_secs(8),
         warning: Some(Duration::from_micros(4000)),
+        window: None,
+        action: hal::wwdt::TimeoutAction::Interrupt,
         clock: ClockConfig {
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
             source: SOURCE,

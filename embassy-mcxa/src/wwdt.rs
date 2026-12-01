@@ -12,13 +12,24 @@
 //! On MCXN the WWDT1 mux and both dividers are in SYSCON (`WDT1CLKSEL`,
 //! `WDTnCLKDIV`, up to divide-by-64), and the source enum is
 //! [`WwdtClockSel`](crate::clocks::periph_helpers::WwdtClockSel).
+//!
+//! A timeout, or a feed outside the window, either resets the chip or raises
+//! the WWDT interrupt ([`TimeoutAction`]). The warning interrupt fires a set
+//! time before the timeout in either mode, so a reset can be preceded by a
+//! chance to log or save state: [`Watchdog::wait_event`] returns when it
+//! arrives. The warning period is at most 1023 counter ticks (about 4 ms at
+//! the default `clk_1m / 4`), so the task waiting for it must be able to run
+//! within that time; for work that must finish before the reset whatever the
+//! executor is doing, bind a handler of your own to the interrupt instead.
 
 #[cfg(feature = "embedded-mcu-hal")]
 use core::convert::Infallible;
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_time::Duration;
+use maitake_sync::WaitCell;
 
 #[cfg(not(feature = "_mcxn"))]
 use crate::clocks::periph_helpers::{Div4, PreEnableParts, WwdtClockSel, WwdtConfig, WwdtInstance};
@@ -41,7 +52,35 @@ pub enum Error {
     TimeoutTooSmall,
     TimeoutTooLarge,
     WarningTooLarge,
+    /// The window is no longer than the warning, or longer than the timeout.
+    InvalidWindow,
 }
+
+/// What the watchdog does on a timeout or a feed outside its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum TimeoutAction {
+    /// Reset the chip (`MOD[WDRESET]`).
+    Reset,
+    /// Raise the WWDT interrupt and report [`Event::Timeout`]; the chip keeps
+    /// running. The event also stops the watchdog (`MOD[WDEN]` clears and the
+    /// counter holds); [`Watchdog::start`] restarts it.
+    Interrupt,
+}
+
+/// A watchdog event, from [`Watchdog::wait_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Event {
+    /// The counter reached the warning value: the timeout is `warning` away.
+    Warning,
+    /// The watchdog timed out or was fed outside its window, with
+    /// [`TimeoutAction::Interrupt`].
+    Timeout,
+}
+
+const EVENT_WARNING: u8 = 1 << 0;
+const EVENT_TIMEOUT: u8 = 1 << 1;
 
 /// WWDT clock configuration
 ///
@@ -86,9 +125,18 @@ impl Default for ClockConfig {
 /// WWDT configuration
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    /// The timeout period after which the watchdog will trigger
+    /// The time from a feed to the timeout.
     pub timeout: Duration,
+    /// Raise the warning interrupt this long before the timeout, up to 1023
+    /// counter ticks.
     pub warning: Option<Duration>,
+    /// Accept feeds only once at most this long is left before the timeout:
+    /// an earlier feed triggers [`Config::action`]. `None` accepts feeds at
+    /// any time. It must be longer than `warning` and no longer than
+    /// `timeout`.
+    pub window: Option<Duration>,
+    /// What a timeout or a feed outside the window does.
+    pub action: TimeoutAction,
     /// Clock configuration
     pub clock: ClockConfig,
 }
@@ -98,6 +146,8 @@ impl Default for Config {
         Self {
             timeout: Duration::from_secs(1),
             warning: None,
+            window: None,
+            action: TimeoutAction::Reset,
             clock: ClockConfig::default(),
         }
     }
@@ -106,6 +156,9 @@ impl Default for Config {
 /// Watchdog peripheral
 pub struct Watchdog<'d> {
     info: &'static Info,
+    /// Counter ticks per second, after the fixed divide-by-4.
+    tick_hz: u32,
+    action: TimeoutAction,
     _phantom: PhantomData<&'d mut ()>,
     _wg: Option<WakeGuard>,
 }
@@ -127,14 +180,17 @@ impl<'d> Watchdog<'d> {
     ) -> Result<Self, Error> {
         let parts = enable_clock::<T>(&config.clock)?;
 
+        let frequency = parts.freq / 4;
         let watchdog = Self {
             info: T::info(),
+            tick_hz: frequency,
+            action: config.action,
             _phantom: PhantomData,
             _wg: parts.wake_guard,
         };
+        let cycles = |d: Duration| (frequency as u64 * d.as_micros()) / 1_000_000;
 
-        let frequency = parts.freq / 4;
-        let timeout_cycles = (frequency as u64 * config.timeout.as_micros()) / 1_000_000;
+        let timeout_cycles = cycles(config.timeout);
 
         // Ensure the value fits in u32 and is within valid range
         //
@@ -149,21 +205,27 @@ impl<'d> Watchdog<'d> {
             return Err(Error::TimeoutTooSmall);
         }
 
-        watchdog.set_timeout_value(timeout_cycles as u32);
-
-        // Windows value is set to max at reset for no effect.
-
-        if let Some(warning_value) = config.warning {
-            let warning_cycles = (frequency as u64 * warning_value.as_micros()) / 1_000_000;
-            if warning_cycles > 0x3FF {
-                return Err(Error::WarningTooLarge);
-            }
-
-            watchdog.set_warning_value(warning_cycles as u16);
-            watchdog.enable_interrupt();
-        } else {
-            watchdog.enable_reset();
+        let warning_cycles = config.warning.map(cycles).unwrap_or(0);
+        if warning_cycles > 0x3FF {
+            return Err(Error::WarningTooLarge);
         }
+        // WINDOW resets to its maximum, which accepts feeds at any time.
+        let window_cycles = match config.window.map(cycles) {
+            Some(w) if w <= warning_cycles || w > timeout_cycles => return Err(Error::InvalidWindow),
+            Some(w) => w,
+            None => 0xFF_FFFF,
+        };
+
+        // WDTOF survives a watchdog reset.
+        watchdog.clear_flags();
+        watchdog.set_timeout_value(timeout_cycles as u32);
+        watchdog
+            .info
+            .regs()
+            .warnint()
+            .write(|w| w.set_warnint(warning_cycles as u16));
+        watchdog.set_window(window_cycles as u32);
+        watchdog.write_mod(|w| w.set_wdreset(config.action == TimeoutAction::Reset));
 
         watchdog.lock_oscillator();
 
@@ -177,10 +239,31 @@ impl<'d> Watchdog<'d> {
         Ok(watchdog)
     }
 
-    /// Start the watchdog timer with the specified timeout period.
+    /// Start the watchdog timer with the specified timeout period, or, in
+    /// interrupt mode, restart it after a timeout.
     pub fn start(&mut self) {
+        // A timeout in interrupt mode holds the counter where it stopped. If
+        // that is above the window, open the window for the restarting feed
+        // and close it again once the counter has reloaded.
+        let window = self.info.regs().window().read().window();
+        let held = self.info.regs().tv().read().count();
+        let reopen = held > window;
+        if reopen {
+            self.set_window(0xFF_FFFF);
+        }
         self.enable();
         self.feed();
+        // The counter takes the feed a few watchdog clock cycles later. Until
+        // then it can read at or below WARNINT (it resets to 0xFF), which
+        // raises a warning that does not belong to this run.
+        let mut polls = 10_000_000u32;
+        while self.info.regs().tv().read().count() == held && polls > 0 {
+            polls -= 1;
+        }
+        if reopen {
+            self.set_window(window);
+        }
+        self.clear_flags();
 
         // Set the WDPROTECT bit to false after the Feed Sequence (0xAA, 0x55)
         self.set_flexible_mode();
@@ -197,26 +280,108 @@ impl<'d> Watchdog<'d> {
         });
     }
 
+    /// Whether the watchdog is counting: after [`Self::start`] and until a
+    /// timeout in interrupt mode.
+    pub fn is_running(&self) -> bool {
+        self.info.regs().mod_().read().wden()
+    }
+
+    /// The time left before the watchdog times out, from the counter.
+    ///
+    /// With a window configured, a feed is accepted once this is no longer
+    /// than the window. The counter takes a feed a few watchdog clock cycles
+    /// after it is written (about 20 µs at the default 250 kHz).
+    pub fn time_left(&self) -> Duration {
+        let ticks = self.info.regs().tv().read().count();
+        Duration::from_micros(ticks as u64 * 1_000_000 / self.tick_hz as u64)
+    }
+
+    /// Wait for the next warning, or, with [`TimeoutAction::Interrupt`],
+    /// timeout. An event that arrived since the last call returns at once; a
+    /// timeout is reported before a warning when both are pending.
+    ///
+    /// In interrupt mode a feed outside the window raises the interrupt, but
+    /// the counter reaching zero only sets `MOD[WDTOF]` and stops the
+    /// watchdog. While the watchdog runs in that mode this also waits on an
+    /// [`embassy_time`] timer for the time left, and then reads the flag.
+    pub async fn wait_event(&self) -> Event {
+        loop {
+            if let Some(event) = self.take_event() {
+                return event;
+            }
+            let woken = self.info.waker.wait();
+            if self.action == TimeoutAction::Interrupt && self.is_running() {
+                // A tick past the counter's end.
+                let left = self.time_left() + Duration::from_micros(1_000_000 / self.tick_hz as u64 + 1);
+                let _ = embassy_futures::select::select(woken, embassy_time::Timer::after(left)).await;
+            } else {
+                let _ = woken.await;
+            }
+        }
+    }
+
+    /// Take a latched event, or a timeout the interrupt did not report.
+    fn take_event(&self) -> Option<Event> {
+        let events = &self.info.events;
+        let take = |bit: u8| events.fetch_and(!bit, Ordering::AcqRel) & bit != 0;
+        if take(EVENT_TIMEOUT) {
+            return Some(Event::Timeout);
+        }
+        if self.action == TimeoutAction::Interrupt {
+            let timed_out = critical_section::with(|_| {
+                let mut v = self.info.regs().mod_().read();
+                if !v.wdtof() {
+                    return false;
+                }
+                // A written 0 clears WDTOF; a written 0 leaves WDINT alone.
+                v.set_wdtof(false);
+                v.set_wdint(false);
+                self.info.regs().mod_().write_value(v);
+                true
+            });
+            if timed_out {
+                return Some(Event::Timeout);
+            }
+        }
+        take(EVENT_WARNING).then_some(Event::Warning)
+    }
+
+    /// Write `MOD` through `f`, leaving the flags alone. `WDINT` clears on a
+    /// written 1, so it is written 0; `WDTOF` takes the written value, so it
+    /// is written back as read.
+    fn write_mod(&self, f: impl FnOnce(&mut pac::wwdt::Mod)) {
+        let mut v = self.info.regs().mod_().read();
+        v.set_wdint(false);
+        f(&mut v);
+        self.info.regs().mod_().write_value(v);
+    }
+
+    /// Clear the warning and timeout flags, and any event they latched.
+    fn clear_flags(&self) {
+        critical_section::with(|_| {
+            let mut v = self.info.regs().mod_().read();
+            v.set_wdint(true);
+            v.set_wdtof(false);
+            self.info.regs().mod_().write_value(v);
+            self.info.events.store(0, Ordering::Relaxed);
+        });
+    }
+
     /// Enable the watchdog timer.
     /// Function is blocking until the watchdog is actually started.
     fn enable(&self) {
-        self.info.regs().mod_().modify(|w| w.set_wden(true));
+        self.write_mod(|w| w.set_wden(true));
         while self.info.regs().tc().read().count() == 0xFF {}
     }
 
     /// Set the watchdog protection mode to flexible.
     fn set_flexible_mode(&self) {
-        self.info.regs().mod_().modify(|w| w.set_wdprotect(false));
+        self.write_mod(|w| w.set_wdprotect(false));
     }
 
-    /// Enable interrupt mode.
-    fn enable_interrupt(&self) {
-        self.info.regs().mod_().modify(|w| w.set_wdreset(false));
-    }
-
-    /// Enable reset mode.
-    fn enable_reset(&self) {
-        self.info.regs().mod_().modify(|w| w.set_wdreset(true));
+    /// Set the window value in clock cycles.
+    fn set_window(&self, window: u32) {
+        self.info.regs().window().write(|w| w.set_window(window));
     }
 
     /// Set the timeout value in clock cycles.
@@ -228,25 +393,16 @@ impl<'d> Watchdog<'d> {
         self.info.regs().tc().write(|w| w.set_count(timeout));
     }
 
-    /// Set the warning interrupt value in clock cycles.
-    ///
-    /// # Arguments
-    ///
-    /// * `warning` - Number of clock cycles before warning interrupt.
-    fn set_warning_value(&self, warning: u16) {
-        self.info.regs().warnint().write(|w| w.set_warnint(warning));
-    }
-
     /// Lock the oscillator to prevent disabling or powering down the watchdog oscillator.
     fn lock_oscillator(&self) {
-        self.info.regs().mod_().modify(|w| w.set_lock(true));
+        self.write_mod(|w| w.set_lock(true));
     }
 }
 
 /// WWDT interrupt handler.
 ///
-/// This handler is called when the watchdog warning interrupt fires.
-/// When reset happens, the interrupt handler will never be reached.
+/// Clears the warning and timeout flags and wakes [`Watchdog::wait_event`].
+/// A timeout in reset mode resets the chip before this runs.
 pub struct InterruptHandler<T: Instance> {
     _phantom: PhantomData<T>,
 }
@@ -254,18 +410,21 @@ pub struct InterruptHandler<T: Instance> {
 impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
     unsafe fn on_interrupt() {
         crate::perf_counters::incr_interrupt_wwdt();
-        if T::info().regs().mod_().read().wdtof() {
-            #[cfg(feature = "defmt")]
-            defmt::trace!("WWDT0: Timeout occurred");
-
-            T::info().regs().mod_().modify(|w| w.set_wdtof(true));
+        let info = T::info();
+        let mut v = info.regs().mod_().read();
+        let mut events = 0;
+        if v.wdtof() {
+            events |= EVENT_TIMEOUT;
         }
-
-        if T::info().regs().mod_().read().wdint() {
-            #[cfg(feature = "defmt")]
-            defmt::trace!("T::INFO().REGS()0: Warning interrupt");
-
-            T::info().regs().mod_().modify(|w| w.set_wdint(true));
+        if v.wdint() {
+            events |= EVENT_WARNING;
+        }
+        if events != 0 {
+            // A written 0 clears WDTOF and a written 1 clears WDINT.
+            v.set_wdtof(false);
+            info.regs().mod_().write_value(v);
+            info.events.fetch_or(events, Ordering::AcqRel);
+            info.waker.wake();
         }
     }
 }
@@ -318,6 +477,8 @@ pub trait Instance: SealedInstance + PeripheralType + 'static + Send {
 
 pub(crate) struct Info {
     pub(crate) regs: pac::wwdt::Wwdt,
+    pub(crate) events: AtomicU8,
+    pub(crate) waker: WaitCell,
 }
 
 impl Info {
@@ -344,6 +505,8 @@ macro_rules! impl_wwdt_instance {
                 fn info() -> &'static $crate::wwdt::Info {
                     static INFO: $crate::wwdt::Info = $crate::wwdt::Info {
                         regs: $crate::pac::[<WWDT $n>],
+                        events: ::core::sync::atomic::AtomicU8::new(0),
+                        waker: maitake_sync::WaitCell::new(),
                     };
                     &INFO
                 }

@@ -264,6 +264,8 @@ pub struct Command<'a, T> {
 
     config: CommandConfig,
     channels: Channels<'a, T>,
+    /// Pull on the command's pads.
+    pull: crate::gpio::Pull,
 }
 
 impl<'a, T: Instance> Command<'a, T> {
@@ -274,6 +276,7 @@ impl<'a, T: Instance> Command<'a, T> {
             loop_count: 0,
             config,
             channels: Channels::Single([channel.into()]),
+            pull: crate::gpio::Pull::Disabled,
         }
     }
 
@@ -293,6 +296,7 @@ impl<'a, T: Instance> Command<'a, T> {
             loop_count: num_loops - 1,
             config,
             channels: Channels::Single([channel.into()]),
+            pull: crate::gpio::Pull::Disabled,
         })
     }
 
@@ -315,7 +319,17 @@ impl<'a, T: Instance> Command<'a, T> {
             loop_count: channels.len() as u8,
             config,
             channels: Channels::Multi(channels),
+            pull: crate::gpio::Pull::Disabled,
         })
+    }
+
+    /// Pull the command's pads up or down while the ADC owns them; they have
+    /// no pull by default. [`Adc::set_pull`] changes it later, for example to
+    /// tell a floating input from one strapped high or low by converting with
+    /// each pull. Internal channels have no pad and ignore it.
+    pub fn with_pull(mut self, pull: crate::gpio::Pull) -> Self {
+        self.pull = pull;
+        self
     }
 }
 
@@ -519,6 +533,19 @@ impl<'a> Adc<'a, Async> {
 }
 
 impl<'a, M: Mode> Adc<'a, M> {
+    /// Change the pull on `command`'s pads (see [`Command::with_pull`]).
+    ///
+    /// Fails with [`Error::InvalidConfig`] if this ADC has no such command.
+    pub fn set_pull(&mut self, command: CommandId, pull: crate::gpio::Pull) -> Result<(), Error> {
+        let command = self.commands.get(command as usize - 1).ok_or(Error::InvalidConfig)?;
+        for channel in command.channels.deref() {
+            if let Some(pin) = &channel.pin {
+                pin.set_pull(pull);
+            }
+        }
+        Ok(())
+    }
+
     /// Trigger ADC conversion(s) via software.
     ///
     /// Initiates conversion(s) for the trigger(s) specified in the bitmask.
@@ -691,7 +718,7 @@ impl<'a, M: Mode> Adc<'a, M> {
 
         for (index, command) in commands.iter().enumerate() {
             for channel in command.channels.deref() {
-                channel.mux();
+                channel.mux(command.pull);
             }
 
             let cmdl = adc.cmdl(index);
@@ -1035,11 +1062,11 @@ pub struct AnyAdcPin<T> {
 
 impl<T> AnyAdcPin<T> {
     #[inline]
-    fn mux(&self) {
+    fn mux(&self, pull: crate::gpio::Pull) {
         if let Some(pin) = &self.pin {
-            // Set to digital GPIO with input buffer disabled and no pull-ups.
+            // Set to digital GPIO with input buffer disabled.
             // TODO also clear digital output value?
-            pin.set_pull(crate::gpio::Pull::Disabled);
+            pin.set_pull(pull);
             #[cfg(not(feature = "_mcxn"))]
             {
                 pin.set_slew_rate(crate::gpio::SlewRate::Fast.into());
@@ -1100,6 +1127,15 @@ impl<T> AnyAdcPin<T> {
                 _phantom: PhantomData,
             })
         }
+    }
+}
+
+#[cfg(feature = "_mcxn")]
+impl<T: Instance> AnyAdcPin<T> {
+    /// The VREFI/VREFO pad (`ANA_7`): channel 7A on both ADCs (RM Table
+    /// 358). With [`crate::vref::Vref`] enabled it carries VREF's output.
+    pub fn vref_out() -> Peri<'static, Self> {
+        Self::internal(7, Side::A)
     }
 }
 
