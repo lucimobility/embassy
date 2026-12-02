@@ -162,19 +162,20 @@ pub(in crate::flexcan) mod tx {
             }
         }
 
-        // Initialize tx_available so all bits are set, indicating that all 32 message buffers are available for use.
+        // Mark every transmit message buffer (see `Info::tx_all`) available.
         info.tx_available.store(info.tx_all(), Ordering::SeqCst);
 
         // Initialize tx_remote so all bits are cleared, indicating that no message buffers were last used to send REMOTE frames (which is true because we just initialized and haven't sent ~any~ messages in this session yet).
         const TX_REMOTE_INIT: u32 = 0x0000_0000;
         info.tx_remote.store(TX_REMOTE_INIT, Ordering::SeqCst);
 
-        // Set all 32 TX message buffers to INACTIVE
+        // Set every message buffer INACTIVE, including the two left out of
+        // `tx_all`. The controller is frozen, so this cannot drop a frame.
         for i in 0..info.mb_count() {
             buffer::set_inactive(info, i);
         }
 
-        // Re-enable interrupts. Set all 32 IMASK1 bits, since we want all 32 message buffers to have an interrupt in IFLAG1
+        // Enable the IFLAG1 interrupt of every transmit message buffer.
         info.control.regs().imask1().write(|w| w.0 = info.tx_all());
 
         Ok(())

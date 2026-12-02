@@ -380,9 +380,17 @@ impl Info {
         if self.fd() { 7 } else { 32 }
     }
 
-    /// The `tx_available` and `IMASK1` mask covering every message buffer.
+    /// The `tx_available` and `IMASK1` mask of the message buffers used for
+    /// transmission: every one except 5 and 15.
+    ///
+    /// ERR052651 (MCXN): writing the CS word of message buffer 5 or 15 at a
+    /// particular point of a frame's reception drops that frame from the
+    /// Enhanced RX FIFO without indication. These buffers are only written
+    /// while frozen, to set them inactive.
     pub(crate) fn tx_all(&self) -> u32 {
-        if self.fd() { (1 << 7) - 1 } else { u32::MAX }
+        const UNUSED: u32 = (1 << 5) | (1 << 15);
+        let all = if self.fd() { (1 << 7) - 1 } else { u32::MAX };
+        all & !UNUSED
     }
 
     /// Resets software state that persists across driver constructions.
@@ -941,8 +949,8 @@ fn init<'d, T: Instance>(
     info.tdc.store(tdc, Ordering::Relaxed);
     functions::apply_operating_mode(info, config.mode);
 
-    // As of rn this FlexCAN driver is based around the idea that all 32 message buffers are dedicated to TX.
-    // So, this isn't something the user should be able to configure.
+    // Every message buffer is for transmission (all but 5 and 15; see
+    // `Info::tx_all`), so this isn't something the user should be able to configure.
     info.control.set_number_of_message_buffers(info.mb_count() as u8);
 
     // Setup rx and tx stuff
