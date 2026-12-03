@@ -10,10 +10,10 @@ use maitake_sync::WaitCell;
 use crate::clocks::periph_helpers::{CTimerClockSel, CTimerConfig, Div4};
 #[cfg(feature = "_mcxn")]
 use crate::clocks::periph_helpers::{CTimerClockSel, Div8};
+#[cfg(feature = "_mcxn")]
+use crate::clocks::{ClockError, Gate, PoweredClock, WakeGuard};
 #[cfg(not(feature = "_mcxn"))]
 use crate::clocks::{ClockError, Gate, PoweredClock, WakeGuard, enable_and_reset};
-#[cfg(feature = "_mcxn")]
-use crate::clocks::{ClockError, Gate, WakeGuard};
 use crate::gpio::GpioPin;
 use crate::{interrupt, pac};
 
@@ -62,8 +62,11 @@ pub enum Error {
 #[derive(Debug, Copy, Clone)]
 #[non_exhaustive]
 pub struct Config {
-    /// Powered clock configuration
-    #[cfg(not(feature = "_mcxn"))]
+    /// Powered clock configuration. On MCXN,
+    /// [`PoweredClock::AlwaysEnabled`] keeps the source running in Deep
+    /// Sleep instead of holding a wake guard, so PWM outputs keep running
+    /// while the chip sleeps. PLL0 stops in Deep Sleep, so it cannot be
+    /// combined with [`CTimerClockSel::Pll0`].
     pub power: PoweredClock,
     /// CTimer clock source
     pub source: CTimerClockSel,
@@ -88,6 +91,7 @@ impl Default for Config {
     #[cfg(feature = "_mcxn")]
     fn default() -> Self {
         Self {
+            power: PoweredClock::NormalEnabledDeepSleepDisabled,
             source: CTimerClockSel::Fro12m,
             div: const { Div8::no_div() },
         }
@@ -132,7 +136,7 @@ fn enable_clock<T: Instance>(config: &Config) -> Result<crate::clocks::periph_he
 #[cfg(feature = "_mcxn")]
 fn enable_clock<T: Instance>(config: &Config) -> Result<crate::clocks::periph_helpers::PreEnableParts, Error> {
     // SAFETY: the caller holds the `Peri<T>` exclusively.
-    unsafe { crate::clocks::periph_helpers::enable_ctimer::<T>(T::INDEX, config.source, config.div) }
+    unsafe { crate::clocks::periph_helpers::enable_ctimer::<T>(T::INDEX, config.source, config.div, config.power) }
         .map_err(Error::ClockSetup)
 }
 

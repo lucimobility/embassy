@@ -1184,6 +1184,7 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
 
 impl<'d> InnerFlexSpi<'d, Async> {
     pub async fn read_vendor_id_async(&mut self) -> Result<u8, IoError> {
+        let _busy = crate::clocks::busy_guard();
         self.issue_ip_command_async(0, self.flash.read_id_seq as usize, 10, None)
             .await?;
 
@@ -1191,6 +1192,7 @@ impl<'d> InnerFlexSpi<'d, Async> {
     }
 
     pub async fn erase_sector_async(&mut self, address: u32) -> Result<(), IoError> {
+        let _busy = crate::clocks::busy_guard();
         self.check_in_bounds(address, 1)?;
         self.write_enable_async().await?;
         self.issue_ip_command_async(address, self.flash.erase_sector_seq as usize, 0, None)
@@ -1201,6 +1203,7 @@ impl<'d> InnerFlexSpi<'d, Async> {
     }
 
     pub async fn read_async(&mut self, address: u32, buffer: &mut [u8]) -> Result<(), IoError> {
+        let _busy = crate::clocks::busy_guard();
         self.check_in_bounds(address, buffer.len())?;
         let mut offset = 0;
 
@@ -1237,6 +1240,7 @@ impl<'d> InnerFlexSpi<'d, Async> {
     }
 
     pub async fn page_program_async(&mut self, address: u32, data: &[u8]) -> Result<(), IoError> {
+        let _busy = crate::clocks::busy_guard();
         self.check_program(address, data.len())?;
 
         self.write_enable_async().await?;

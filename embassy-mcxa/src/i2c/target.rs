@@ -372,7 +372,13 @@ impl<'d, M: Mode> I2c<'d, M> {
         #[cfg(feature = "_mcxn")]
         let (parts, flexcomm) = {
             let ClockConfig { source, div } = config.clock_config;
-            super::enable_flexcomm::<T>(source, div).map_err(SetupError::ClockSetup)?
+            super::enable_flexcomm::<T>(
+                source,
+                div,
+                // A target must answer whenever it is addressed.
+                Some(crate::clocks::PoweredClock::NormalEnabledDeepSleepDisabled),
+            )
+            .map_err(SetupError::ClockSetup)?
         };
 
         scl.mux();

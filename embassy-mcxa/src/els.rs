@@ -350,6 +350,7 @@ impl<'d> Els<'d, Async> {
 
     /// Delete the key in `slot` (both slots of a 256-bit key).
     pub async fn delete_key(&mut self, slot: KeySlot) -> Result<(), Error> {
+        let _busy = crate::clocks::busy_guard();
         self.delete_key_inner::<true>(slot).await
     }
 
@@ -361,12 +362,14 @@ impl<'d> Els<'d, Async> {
         properties: KeyProperties,
         derivation_data: &[u8; 12],
     ) -> Result<(), Error> {
+        let _busy = crate::clocks::busy_guard();
         self.ckdf_inner::<true>(source, target, properties, derivation_data)
             .await
     }
 
     /// Fill `dest` from the ELS DRBG. See [`Els::blocking_fill_random`].
     pub async fn fill_random(&mut self, dest: &mut [u8]) -> Result<(), Error> {
+        let _busy = crate::clocks::busy_guard();
         self.fill_random_inner::<true>(dest).await
     }
 
@@ -379,6 +382,7 @@ impl<'d> Els<'d, Async> {
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<[u8; 16], Error> {
+        let _busy = crate::clocks::busy_guard();
         self.gcm::<true>(key, nonce, aad, buffer, 0).await
     }
 
@@ -392,6 +396,7 @@ impl<'d> Els<'d, Async> {
         buffer: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), Error> {
+        let _busy = crate::clocks::busy_guard();
         let result = self.gcm::<true>(key, nonce, aad, buffer, gcm::DECRYPT).await;
         check_tag(result, buffer, tag)
     }

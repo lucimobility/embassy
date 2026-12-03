@@ -18,6 +18,7 @@ use core::cell::RefCell;
 
 pub use self::power::CoreVoltage;
 pub use self::sleep::{PoweredClock, WakeGuard, active_wake_guards, deep_sleep_if_possible};
+pub(crate) use self::sleep::{WakeHold, deep_sleep_count};
 use crate::pac;
 
 mod osc;
@@ -996,7 +997,8 @@ pub mod periph_helpers {
 
         Ok(PreEnableParts {
             freq: source_hz / div.into_divisor(),
-            wake_guard: Some(super::WakeGuard::new()),
+            // The driver holds a guard only while it is busy.
+            wake_guard: None,
         })
     }
 
@@ -1051,8 +1053,23 @@ pub mod periph_helpers {
         index: usize,
         source: CTimerClockSel,
         div: Div8,
+        power: super::PoweredClock,
     ) -> Result<PreEnableParts, ClockError> {
         let source_hz = source.freq()?;
+        if source == CTimerClockSel::Clk1m {
+            // CLOCK_CTRL[FRO1MHZ_CLK_ENA] gates clk_1m into the clock-gen
+            // muxes and dividers, CTIMERnCLKDIV among them.
+            pac::SYSCON0.clock_ctrl().modify(|w| w.set_fro1mhz_clk_ena(true));
+        }
+        let deep_sleep_source = match source {
+            CTimerClockSel::Clk1m | CTimerClockSel::Fro12m => super::sleep::DeepSleepSource::Fro12m,
+            CTimerClockSel::FroHf => super::sleep::DeepSleepSource::Firc,
+            CTimerClockSel::Pll0 if power == super::PoweredClock::AlwaysEnabled => {
+                return Err(ClockError::InvalidConfig);
+            }
+            // Only reached with a guard, which ignores the source.
+            CTimerClockSel::Pll0 => super::sleep::DeepSleepSource::Firc,
+        };
         let syscon = pac::SYSCON0;
         let clksel = syscon.ctimerclksel(index);
         let clkdiv = syscon.ctimerclkdiv(index);
@@ -1073,7 +1090,7 @@ pub mod periph_helpers {
 
         Ok(PreEnableParts {
             freq: source_hz / div.into_divisor(),
-            wake_guard: Some(super::WakeGuard::new()),
+            wake_guard: super::sleep::guard_for(power, deep_sleep_source),
         })
     }
 
@@ -1135,7 +1152,8 @@ pub mod periph_helpers {
         unsafe { G::initialize()? };
         Ok(PreEnableParts {
             freq: source_hz / div.into_divisor(),
-            wake_guard: Some(super::WakeGuard::new()),
+            // The driver holds a guard only while it is busy.
+            wake_guard: None,
         })
     }
 

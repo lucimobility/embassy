@@ -725,7 +725,8 @@ impl<'d, M: Mode> I2c<'d, M> {
         #[cfg(feature = "_mcxn")]
         let (parts, flexcomm) = {
             let ClockConfig { source, div } = config.clock_config;
-            super::enable_flexcomm::<T>(source, div).map_err(SetupError::ClockSetup)?
+            // The controller holds a guard only while a transfer runs.
+            super::enable_flexcomm::<T>(source, div, None).map_err(SetupError::ClockSetup)?
         };
 
         scl.mux();
@@ -1421,6 +1422,7 @@ impl<'d> I2c<'d, Async> {
 
 impl<'d> AsyncEngine for I2c<'d, Async> {
     async fn async_read_internal(&mut self, address: u8, read: &mut [u8], send_stop: SendStop) -> Result<(), IOError> {
+        let _busy = crate::clocks::busy_guard();
         if read.is_empty() {
             return Err(IOError::InvalidReadBufferLength);
         }
@@ -1479,6 +1481,7 @@ impl<'d> AsyncEngine for I2c<'d, Async> {
     }
 
     async fn async_write_internal(&mut self, address: u8, write: &[u8], send_stop: SendStop) -> Result<(), IOError> {
+        let _busy = crate::clocks::busy_guard();
         self.async_start(address, false).await?;
 
         // perform corrective action if the future is dropped
@@ -1609,6 +1612,7 @@ impl<'d> I2c<'d, Dma<'d>> {
 #[cfg(not(feature = "_mcxn"))]
 impl<'d> AsyncEngine for I2c<'d, Dma<'d>> {
     async fn async_read_internal(&mut self, address: u8, read: &mut [u8], send_stop: SendStop) -> Result<(), IOError> {
+        let _busy = crate::clocks::busy_guard();
         if read.is_empty() {
             return Err(IOError::InvalidReadBufferLength);
         }
@@ -1706,6 +1710,7 @@ impl<'d> AsyncEngine for I2c<'d, Dma<'d>> {
     }
 
     async fn async_write_internal(&mut self, address: u8, write: &[u8], send_stop: SendStop) -> Result<(), IOError> {
+        let _busy = crate::clocks::busy_guard();
         self.async_start(address, false).await?;
 
         // Usually, embassy HALs error out with an empty write,

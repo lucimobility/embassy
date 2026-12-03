@@ -27,7 +27,7 @@ use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_mcxa as hal;
 use embassy_time::{Duration, with_timeout};
-use embedded_io_async::{Read, Write};
+use embedded_io_async::Write;
 use hal::clocks::PoweredClock;
 use hal::clocks::config::{CoreSleep, MainClock};
 use hal::lpuart::{BufferedInterruptHandler, Config, Lpuart};

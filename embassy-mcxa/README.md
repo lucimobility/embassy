@@ -137,10 +137,21 @@ is taken.
 and the flash in doze (ERR051993 requires `FLASHDOZE` whenever the core clock
 gates), or Deep Sleep through the HAL's `executor-platform` executor. Deep
 Sleep is entered whenever no `WakeGuard` is held; drivers whose clocks stop in
-Deep Sleep hold one for their lifetime, the LPSPI controller only while an
-async operation runs, and an LPUART configured with
-`power: PoweredClock::AlwaysEnabled` keeps its source running instead, so its
-receiver can wake the chip (checked at 921600 baud). GPIO edges wake it too.
+Deep Sleep hold one: the LPSPI and LPI2C controllers, FlexSPI and the ADC
+only while an async operation runs (as do ELS operations and
+memory-to-memory DMA), LPUART, the LPI2C target, CAN and CTIMER for their
+lifetime. An LPUART or CTIMER configured with
+`power: PoweredClock::AlwaysEnabled` keeps its source running instead, so a
+receiver, including a DMA `read_until_idle`, can wake the chip (checked at
+921600 baud) and a PWM keeps running. A buffered LPUART with
+`Config::wake_on_rx_edge`, or an async CAN driver with
+`FlexCanConfig::wake_on_bus`, lets its clock stop instead and holds a guard
+only while its bus is active: an edge on RXD (`BAUD[RXEDGIE]`) or on the CAN
+bus (FlexCAN self wake-up) wakes the chip, at the cost of the first data. The
+LPUART discards what arrives until the line is first idle for two character
+times, and FlexCAN does not receive the frame that woke it; both then stay
+awake until their bus has been quiet for a configured time. GPIO edges and
+the RTC alarm wake it too; WWDT, CMP and the time drivers hold no guard.
 `ClocksConfig::deep_sleep` can keep FRO12M or FIRC running and selects an
 experimental DCDC pulse-refresh mode; `disable_voltage_detectors` turns the
 Active-mode LVD and HVD off. In Deep Sleep the regulators drop to 1.0 V at low

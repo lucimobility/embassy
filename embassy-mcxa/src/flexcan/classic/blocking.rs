@@ -59,6 +59,10 @@ impl<'d> FlexCan<'d, Blocking> {
         tx: Peri<'d, impl TxPin<T>>,
         config: FlexCanConfig<'_>,
     ) -> Result<Self, InitError> {
+        #[cfg(feature = "_mcxn")]
+        if config.wake_on_bus.is_some() {
+            return Err(InitError::WakeNeedsAsync);
+        }
         let (info, rx_pin, tx_pin, wake_guard) = super::init::<T>(peri, rx, tx, &config)?;
 
         info.control.unfreeze();

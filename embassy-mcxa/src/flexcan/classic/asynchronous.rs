@@ -143,6 +143,12 @@ impl<'d> FlexCan<'d, Async> {
     pub fn rx_dropped_count(&self) -> RxDroppedCount {
         self.rx.rx_dropped_count()
     }
+
+    /// See [`FlexCanRx::bus_wakes`].
+    #[cfg(feature = "_mcxn")]
+    pub fn bus_wakes(&self) -> u32 {
+        self.rx.bus_wakes()
+    }
 }
 
 /// Stores information tracking how many RX messages have been dropped thus far, if any.
@@ -211,7 +217,11 @@ impl<'d> FlexCanTx<'d, Async> {
         let _ = info
             .tx_waker
             .wait_for(|| match tx::dispatch(self.info, &message) {
-                Ok(()) => true,
+                Ok(()) => {
+                    #[cfg(feature = "_mcxn")]
+                    self.info.bus_wake.tx_start();
+                    true
+                }
                 Err(WouldBlock) => {
                     self.info.tx_mailbox_full_count.fetch_add(1, Ordering::Relaxed);
                     false
@@ -260,7 +270,11 @@ impl<'d> FlexCanTx<'d, Async> {
 
         let message = tx::TxMessage::from(frame);
         match tx::dispatch(self.info, &message) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                #[cfg(feature = "_mcxn")]
+                self.info.bus_wake.tx_start();
+                Ok(())
+            }
             Err(WouldBlock) => {
                 self.info.tx_mailbox_full_count.fetch_add(1, Ordering::Relaxed);
                 Err(SendError::TxMailboxFull)
@@ -277,7 +291,23 @@ impl<'d> FlexCanRx<'d, Async> {
     /// If there are no new messages, this call asynchronously
     /// waits for new messages to arrive.
     pub async fn receive(&self) -> Frame {
+        #[cfg(feature = "_mcxn")]
+        if self.info.bus_wake.enabled() {
+            use embassy_futures::select::{Either, select};
+            match select(self.mode.rx_receiver.receive(), self.info.bus_wake.release_when_idle()).await {
+                Either::First(frame) => return frame,
+                Either::Second(never) => match never {},
+            }
+        }
         self.mode.rx_receiver.receive().await
+    }
+
+    /// Wake-ups from Deep Sleep on bus activity so far, with
+    /// [`FlexCanConfig::wake_on_bus`](super::FlexCanConfig::wake_on_bus).
+    /// Wraps.
+    #[cfg(feature = "_mcxn")]
+    pub fn bus_wakes(&self) -> u32 {
+        self.info.bus_wake.wakes()
     }
 
     /// Like `receive()`, but returns immediately if there are no new messages (rather than waiting for more to arrive).
@@ -317,6 +347,9 @@ impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
         let info = T::info();
         let can = info.control.regs();
 
+        #[cfg(feature = "_mcxn")]
+        info.bus_wake.on_interrupt(can);
+
         // Check if this interrupt was triggered due to a hardware RX fifo overflow
         // putting this first instead of in RX STUFF since it is good to clear these W1C flags ASAP in case
         // the flag gets triggered again while we're still in the ISR
@@ -331,13 +364,23 @@ impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
         if mailbox::tx::reclaim_completed(info) {
             T::PERF_INT_WAKE_INCR();
             info.tx_waker.wake(); // Tell sleepers that there's an available TX buffer now
+            #[cfg(feature = "_mcxn")]
+            if info.tx_available.load(Ordering::Acquire) == info.tx_all() {
+                info.bus_wake.tx_done();
+            }
         }
 
         /* RX STUFF: */
 
         // Check if any RX messages can be dequeued, and if so, dequeue them.
         let rx_sender: Option<SendDynamicSender<'static, Frame>> = info.rx_sender.lock(|c| c.get());
+        #[cfg(feature = "_mcxn")]
+        let mut received = false;
         while let Some(message) = mailbox::rx::fifo::get(info) {
+            #[cfg(feature = "_mcxn")]
+            {
+                received = true;
+            }
             // Dequeue a frame from the hardware RX FIFO
             let frame: Frame = match message.try_into() {
                 Ok(message) => message,
@@ -358,6 +401,11 @@ impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
                 // if the software queue is full, drop the frame, and increment the `rx_dropped_count_channel` counter.
                 info.rx_dropped_count_channel.fetch_add(1, Ordering::Relaxed);
             }
+        }
+
+        #[cfg(feature = "_mcxn")]
+        if received {
+            info.bus_wake.on_receive();
         }
 
         /* BUSOFF STUFF: */

@@ -487,6 +487,7 @@ impl<'a> Adc<'a, Async> {
     ///
     /// If no conversion is pending, None is returned.
     pub async fn wait_get_conversion(&mut self) -> Option<Conversion> {
+        let _busy = crate::clocks::busy_guard();
         self.info
             .wait_cell()
             .wait_for_value(|| {
@@ -511,6 +512,7 @@ impl<'a> Adc<'a, Async> {
     ///
     /// If no conversion is pending, None is returned.
     pub async fn wait_conversion(&mut self) -> Conversion {
+        let _busy = crate::clocks::busy_guard();
         self.info
             .wait_cell()
             .wait_for_value(|| {

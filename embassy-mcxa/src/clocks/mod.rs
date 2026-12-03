@@ -21,5 +21,18 @@ pub(crate) use mcxa::glikey_access_ready;
 pub(crate) use mcxn::enable_ostimer_clock;
 #[cfg(feature = "_mcxn")]
 pub use mcxn::*;
+
+/// A wake guard for one operation that needs clocks Deep Sleep stops.
+///
+/// On MCXN, drivers that are idle between operations hold no guard for
+/// their lifetime and take one per operation instead, so an idle driver
+/// does not keep the chip out of Deep Sleep. MCXA drivers hold theirs for
+/// their lifetime, so this returns none there.
+pub(crate) fn busy_guard() -> Option<WakeGuard> {
+    #[cfg(feature = "_mcxn")]
+    return Some(WakeGuard::new());
+    #[cfg(not(feature = "_mcxn"))]
+    None
+}
 #[cfg(feature = "_mcxn")]
 pub(crate) use mcxn::{Gate, disable, init_gpio_clocks, wait};

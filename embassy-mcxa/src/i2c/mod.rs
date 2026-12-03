@@ -56,6 +56,7 @@ pub(crate) trait SealedInstance: InstanceGate {
 pub(crate) fn enable_flexcomm<T: Instance>(
     source: crate::clocks::periph_helpers::FlexcommClockSel,
     div: crate::clocks::periph_helpers::Div8,
+    power: Option<crate::clocks::PoweredClock>,
 ) -> Result<
     (
         crate::clocks::periph_helpers::PreEnableParts,
@@ -72,7 +73,7 @@ pub(crate) fn enable_flexcomm<T: Instance>(
             crate::clocks::periph_helpers::FlexcommFunction::I2c,
             source,
             div,
-            Some(crate::clocks::PoweredClock::NormalEnabledDeepSleepDisabled),
+            power,
         )
     }
 }

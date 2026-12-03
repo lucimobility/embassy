@@ -1302,7 +1302,7 @@ impl DmaChannel<'_> {
             });
         }
 
-        Ok(Transfer::new(self.reborrow()))
+        Ok(Transfer::new_memory(self.reborrow()))
     }
 
     /// Fill a memory buffer with a pattern value (memset).
@@ -1387,7 +1387,7 @@ impl DmaChannel<'_> {
             });
         }
 
-        Ok(Transfer::new(self.reborrow()))
+        Ok(Transfer::new_memory(self.reborrow()))
     }
 
     /// Write data from memory to a peripheral register.
@@ -2541,6 +2541,10 @@ pub(crate) fn half_waker(dma: usize, channel: usize) -> &'static WaitCell {
 #[must_use = "DMA is already armed; retain storage until actual hardware completion or retirement"]
 pub struct Transfer<'a> {
     channel: DmaChannel<'a>,
+    /// Held by memory-to-memory transfers, which nothing else keeps the
+    /// chip awake for. A peripheral-paced transfer follows its peripheral's
+    /// guard.
+    _busy: Option<crate::clocks::WakeGuard>,
 }
 
 impl<'a> Transfer<'a> {
@@ -2548,7 +2552,15 @@ impl<'a> Transfer<'a> {
     ///
     /// The caller must have already configured and started the DMA channel.
     pub(crate) fn new(channel: DmaChannel<'a>) -> Self {
-        Self { channel }
+        Self { channel, _busy: None }
+    }
+
+    /// As [`Self::new`], for a memory-to-memory transfer.
+    fn new_memory(channel: DmaChannel<'a>) -> Self {
+        Self {
+            channel,
+            _busy: crate::clocks::busy_guard(),
+        }
     }
 
     /// Check if the transfer is still running.

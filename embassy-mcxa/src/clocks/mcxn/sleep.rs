@@ -29,7 +29,7 @@
 //! cold reset, so [`configure`] always writes it; otherwise a setting left
 //! by earlier firmware locks out a debugger whenever the core idles.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use critical_section::CriticalSection;
 
@@ -155,6 +155,48 @@ impl Drop for WakeGuard {
         let old = WAKE_GUARDS.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(old != 0);
     }
+}
+
+/// A wake guard that interrupt handlers can take and release, for drivers
+/// that keep the chip awake only while their bus is active.
+pub(crate) struct WakeHold(AtomicBool);
+
+impl WakeHold {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// Keep the chip out of Deep Sleep until [`Self::release`].
+    pub(crate) fn hold(&self) {
+        if !self.0.swap(true, Ordering::AcqRel) {
+            WAKE_GUARDS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Drop this hold, allowing Deep Sleep again if it was the last guard.
+    /// Returns whether it was held.
+    pub(crate) fn release(&self) -> bool {
+        let held = self.0.swap(false, Ordering::AcqRel);
+        if held {
+            WAKE_GUARDS.fetch_sub(1, Ordering::AcqRel);
+        }
+        held
+    }
+
+    /// Whether this hold is taken.
+    pub(crate) fn is_held(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Deep Sleep entries so far, wrapping.
+static DEEP_SLEEPS: AtomicU32 = AtomicU32::new(0);
+
+/// The number of Deep Sleep entries so far, wrapping. A driver compares two
+/// readings to learn whether its functional clock may have stopped between
+/// them.
+pub(crate) fn deep_sleep_count() -> u32 {
+    DEEP_SLEEPS.load(Ordering::Acquire)
 }
 
 /// Whether any [`WakeGuard`] is held.
@@ -313,6 +355,7 @@ pub unsafe fn deep_sleep_if_possible(cs: &CriticalSection) -> bool {
     // SLEEPDEEP is already set for the gated WFE. SEVONPEND lets a masked
     // interrupt end the WFE.
     cortex_m::asm::wfe();
+    DEEP_SLEEPS.fetch_add(1, Ordering::AcqRel);
     cmc.gpmctrl().write(|w| w.0 = 0);
     cmc.ckctrl().write(|w| w.0 = CKMODE_CORE_GATED.into());
     if raise {

@@ -157,16 +157,6 @@ impl Default for Config {
     }
 }
 
-/// A guard for the duration of an async operation. On MCXN the controller
-/// holds no guard while idle: its registers keep their state in Deep Sleep,
-/// and blocking operations keep the CPU awake anyway.
-fn busy_guard() -> Option<WakeGuard> {
-    #[cfg(feature = "_mcxn")]
-    return Some(WakeGuard::new());
-    #[cfg(not(feature = "_mcxn"))]
-    None
-}
-
 /// Spi driver.
 pub struct Spi<'d, M: IoMode> {
     info: &'static Info,
@@ -1020,31 +1010,31 @@ where
 {
     /// Read data from Spi async execution until done.
     pub async fn async_read(&mut self, data: &mut [u8]) -> Result<(), IoError> {
-        let _busy = busy_guard();
+        let _busy = crate::clocks::busy_guard();
         <Self as AsyncEngine>::async_read_internal(self, data).await
     }
 
     /// Write data to Spi async execution until done.
     pub async fn async_write(&mut self, data: &[u8]) -> Result<(), IoError> {
-        let _busy = busy_guard();
+        let _busy = crate::clocks::busy_guard();
         <Self as AsyncEngine>::async_write_internal(self, data).await
     }
 
     /// Transfer data to SPI async execution until done.
     pub async fn async_transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), IoError> {
-        let _busy = busy_guard();
+        let _busy = crate::clocks::busy_guard();
         <Self as AsyncEngine>::async_transfer_internal(self, read, write).await
     }
 
     /// Transfer data in place to SPI async execution until done.
     pub async fn async_transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), IoError> {
-        let _busy = busy_guard();
+        let _busy = crate::clocks::busy_guard();
         <Self as AsyncEngine>::async_transfer_in_place_internal(self, data).await
     }
 
     /// Async flush.
     pub async fn async_flush(&mut self) -> Result<(), IoError> {
-        let _busy = busy_guard();
+        let _busy = crate::clocks::busy_guard();
         self.pcs_end();
         self.info
             .wait_cell()
@@ -1572,7 +1562,7 @@ where
     ) -> Result<(), Self::Error> {
         use embedded_hal_1::spi::Operation;
         // The chip select stays asserted through the delays too.
-        let _busy = busy_guard();
+        let _busy = crate::clocks::busy_guard();
         self.pcs_hold = true;
         let mut result = Ok(());
         for op in operations {

@@ -139,6 +139,8 @@ macro_rules! impl_can_instance {
                         interrupt_unpend: $crate::interrupt::typelevel::[<CAN $n>]::unpend,
                         clock_disable: $crate::clocks::disable::<$crate::peripherals::[<CAN $n>]>,
                         pins: $crate::flexcan::classic::halves::Pins::new(),
+                        #[cfg(feature = "_mcxn")]
+                        bus_wake: $crate::flexcan::classic::BusWake::new(),
                     };
                     &INFO
                 }

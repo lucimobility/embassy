@@ -23,6 +23,8 @@ pub(crate) mod bbq;
 mod blocking;
 mod buffered;
 mod dma;
+#[cfg(feature = "_mcxn")]
+mod edge_wake;
 
 #[cfg(not(feature = "_mcxn"))]
 pub use bbq::{
@@ -48,6 +50,8 @@ pub(crate) struct State {
     /// Single-wire half-duplex: TXD carries both directions and `CTRL[TXDIR]`
     /// turns it around.
     single_wire: AtomicBool,
+    #[cfg(feature = "_mcxn")]
+    edge_wake: edge_wake::EdgeWake,
 }
 
 /// Value corresponding to either the Tx or the Rx part of the Uart being active.
@@ -107,6 +111,8 @@ impl State {
             tx_rx_refmask: TxRxRefMask::new(),
             clock_hz: AtomicU32::new(0),
             single_wire: AtomicBool::new(false),
+            #[cfg(feature = "_mcxn")]
+            edge_wake: edge_wake::EdgeWake::new(),
         }
     }
 }
@@ -768,6 +774,21 @@ pub struct Config {
     /// Swap TXD and RXD pins. MCXN's LPUART has no pin swap.
     #[cfg(not(feature = "_mcxn"))]
     pub swap_txd_rxd: bool,
+    /// Wake from Deep Sleep on receive activity, losing the first data
+    /// (buffered mode only, with `power` left at
+    /// [`PoweredClock::NormalEnabledDeepSleepDisabled`]).
+    ///
+    /// The driver then holds no wake guard while idle: the transmitter keeps
+    /// the chip awake only while it sends, and the receiver from an edge on
+    /// RXD until the line has been idle for this many bit times (1 to
+    /// 16383). The functional clock stops in Deep Sleep, so when an edge
+    /// wakes the chip from Deep Sleep, everything received until the line
+    /// is first idle for two character times is discarded, and counted by
+    /// `wake_drops`. A sender can wake the chip with a first message and
+    /// follow it, after that gap and within the idle time, with data that
+    /// arrives intact.
+    #[cfg(feature = "_mcxn")]
+    pub wake_on_rx_edge: Option<u16>,
 }
 
 impl Default for Config {
@@ -795,6 +816,8 @@ impl Default for Config {
             source: LpuartClockSel::Fro12m,
             #[cfg(feature = "_mcxn")]
             div: Div8::no_div(),
+            #[cfg(feature = "_mcxn")]
+            wake_on_rx_edge: None,
         }
     }
 }
@@ -943,6 +966,9 @@ impl<M: Mode> Drop for LpuartTx<'_, M> {
             self.state.tx_buf.deinit();
         }
 
+        #[cfg(feature = "_mcxn")]
+        self.state.edge_wake.stop_tx();
+
         if self.state.tx_rx_refmask.set_inactive_fetch_last(TxRxRef::Tx) {
             disable_peripheral(self.info);
         }
@@ -968,6 +994,9 @@ impl<M: Mode> Drop for LpuartRx<'_, M> {
         unsafe {
             self.state.rx_buf.deinit();
         }
+
+        #[cfg(feature = "_mcxn")]
+        self.state.edge_wake.stop_rx(self.info.regs());
 
         if self.state.tx_rx_refmask.set_inactive_fetch_last(TxRxRef::Rx) {
             disable_peripheral(self.info);
@@ -998,6 +1027,13 @@ impl<'a, M: Mode> Lpuart<'a, M> {
         // Check if the peripheral was leaked using [core::mem::forget], and clean up the peripheral.
         if T::state().tx_rx_refmask.fetch_any_alive_reset() {
             disable_peripheral(T::info());
+        }
+        #[cfg(feature = "_mcxn")]
+        T::state().edge_wake.forget();
+        // Buffered constructors take this option out before calling here.
+        #[cfg(feature = "_mcxn")]
+        if config.wake_on_rx_edge.is_some() {
+            return Err(Error::InvalidArgument);
         }
 
         // Enable clocks
@@ -1146,6 +1182,14 @@ impl<'a, M: Mode> LpuartTx<'a, M> {
 }
 
 impl<'a, M: Mode> LpuartRx<'a, M> {
+    /// How many times receive activity woke the chip from Deep Sleep and
+    /// the data up to the next idle line was discarded, with
+    /// [`Config::wake_on_rx_edge`]. Wraps.
+    #[cfg(feature = "_mcxn")]
+    pub fn wake_drops(&self) -> u32 {
+        self.state.edge_wake.drops()
+    }
+
     /// Change the baud rate of the whole LPUART, as [`Lpuart::set_baudrate`]
     /// does: the transmitter and receiver share it, so this changes the
     /// other half's rate too.

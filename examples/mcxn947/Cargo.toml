@@ -22,6 +22,7 @@ time-lptmr = ["embassy-mcxa/time-driver-lptmr"]
 [dependencies]
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = { version = "0.7", features = ["set-sp", "set-vtor"] }
+critical-section = "1.2"
 crc = "3.4.0"
 defmt = "1.0"
 defmt-rtt = "1.0"

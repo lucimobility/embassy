@@ -2,6 +2,8 @@ use core::marker::PhantomData;
 
 use embassy_hal_internal::Peri;
 
+#[cfg(feature = "_mcxn")]
+use super::edge_wake::MAX_IDLE_BITS;
 use super::*;
 use crate::clocks::WakeGuard;
 use crate::interrupt::typelevel::Interrupt;
@@ -39,8 +41,28 @@ impl<'a> Lpuart<'a, Buffered> {
             unsafe { T::state().rx_buf.init(rx_buffer.as_mut_ptr(), rx_buffer.len()) };
         }
 
+        #[cfg(feature = "_mcxn")]
+        let idle_bits = config.wake_on_rx_edge;
+        #[cfg(feature = "_mcxn")]
+        if let Some(bits) = idle_bits
+            && (bits == 0 || bits > MAX_IDLE_BITS || config.power != PoweredClock::NormalEnabledDeepSleepDisabled)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        #[cfg(feature = "_mcxn")]
+        let config = Config {
+            wake_on_rx_edge: None,
+            ..config
+        };
+
         // Enable clocks and initialize hardware
-        let wake_guard = Self::init_for::<T>(function, enable_tx, enable_rx, enable_cts, enable_rts, config)?;
+        #[allow(unused_mut)]
+        let mut wake_guard = Self::init_for::<T>(function, enable_tx, enable_rx, enable_cts, enable_rts, config)?;
+        #[cfg(feature = "_mcxn")]
+        if let Some(bits) = idle_bits {
+            T::state().edge_wake.enable(T::info().regs(), bits);
+            wake_guard = None;
+        }
 
         // Enable interrupts for buffered operation
         cortex_m::interrupt::free(|_| {
@@ -60,6 +82,12 @@ impl<'a> Lpuart<'a, Buffered> {
         T::Interrupt::unpend();
         unsafe {
             T::Interrupt::enable();
+        }
+
+        // The single-wire receiver is armed once it listens on TXD.
+        #[cfg(feature = "_mcxn")]
+        if enable_rx {
+            T::state().edge_wake.arm(T::info().regs());
         }
 
         Ok(wake_guard)
@@ -304,6 +332,8 @@ impl<'a> Lpuart<'a, Buffered> {
             false,
         )?;
         Self::enter_single_wire::<T>();
+        #[cfg(feature = "_mcxn")]
+        T::state().edge_wake.arm(T::info().regs());
         Ok(Self {
             tx: LpuartTx::new_inner::<T>(tx_pin, None, Buffered, wg.clone()),
             rx: LpuartRx::new_inner_single_wire::<T>(Buffered, wg),
@@ -338,6 +368,12 @@ impl<'a> Lpuart<'a, Buffered> {
     /// of zero length.
     pub fn try_read(&mut self, buf: &mut [u8]) -> usize {
         self.rx.try_read(buf)
+    }
+
+    /// See [`LpuartRx::wake_drops`].
+    #[cfg(feature = "_mcxn")]
+    pub fn wake_drops(&self) -> u32 {
+        self.rx.wake_drops()
     }
 }
 
@@ -475,6 +511,8 @@ impl<'a> LpuartTx<'a, Buffered> {
         let written = starting_len - window.len();
 
         if written > 0 {
+            #[cfg(feature = "_mcxn")]
+            self.state.edge_wake.tx_start();
             // Take the line in single-wire mode, then enable the TX interrupt
             // to start transmission.
             cortex_m::interrupt::free(|_| {
@@ -639,6 +677,13 @@ impl<T: Instance> crate::interrupt::typelevel::Handler<T::Interrupt> for Buffere
         let regs = T::info().regs();
         let state = T::state();
 
+        #[cfg(feature = "_mcxn")]
+        state.edge_wake.on_interrupt_edge(regs);
+        #[cfg(feature = "_mcxn")]
+        let discard = state.edge_wake.discarding();
+        #[cfg(not(feature = "_mcxn"))]
+        let discard = false;
+
         let ctrl = regs.ctrl().read();
         let stat = regs.stat().read();
         let param = regs.param().read();
@@ -671,17 +716,21 @@ impl<T: Instance> crate::interrupt::typelevel::Handler<T::Interrupt> for Buffere
             if has_rx_fifo {
                 // Read from FIFO as long as there is data available and
                 // somewhere to put it
-                while regs.water().read().rxcount() > 0 && !state.rx_buf.is_full() {
+                while regs.water().read().rxcount() > 0 && (discard || !state.rx_buf.is_full()) {
                     let byte = regs.data().read().0 as u8;
-                    writer.push_one(byte);
-                    pushed_any = true;
+                    if !discard {
+                        writer.push_one(byte);
+                        pushed_any = true;
+                    }
                 }
             } else {
                 // Read single byte if possible
-                if regs.stat().read().rdrf() && !state.rx_buf.is_full() {
+                if regs.stat().read().rdrf() && (discard || !state.rx_buf.is_full()) {
                     let byte = (regs.data().read().0 & 0xFF) as u8;
-                    writer.push_one(byte);
-                    pushed_any = true;
+                    if !discard {
+                        writer.push_one(byte);
+                        pushed_any = true;
+                    }
                 }
             }
 
@@ -745,12 +794,17 @@ impl<T: Instance> crate::interrupt::typelevel::Handler<T::Interrupt> for Buffere
                 regs.ctrl().modify(|w| w.set_tcie(false));
                 if state.tx_buf.is_empty() {
                     single_wire_release(T::info(), state);
+                    #[cfg(feature = "_mcxn")]
+                    state.edge_wake.tx_done();
                 }
             });
 
             T::PERF_INT_WAKE_INCR();
             state.tx_waker.wake();
         }
+
+        #[cfg(feature = "_mcxn")]
+        state.edge_wake.on_interrupt_idle(regs);
     }
 }
 

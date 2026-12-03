@@ -33,6 +33,11 @@
 
 pub(crate) mod asynchronous;
 pub(crate) mod blocking;
+#[cfg(feature = "_mcxn")]
+mod bus_wake;
+#[cfg(feature = "_mcxn")]
+#[doc(hidden)]
+pub use bus_wake::BusWake;
 pub mod frame;
 mod mailbox;
 mod timing;
@@ -83,6 +88,11 @@ pub enum InitError {
     /// This error indicates that the hardware didn't response
     /// within a reasonable timeframe to a request the HAL made.
     Timeout,
+
+    /// `wake_on_bus` was set for the blocking driver; it needs the async
+    /// driver's interrupt handler.
+    #[cfg(feature = "_mcxn")]
+    WakeNeedsAsync,
 
     /// This error indicates that you attempted enabling the
     /// `protocol_exception` feature in `FlexCanConfig` on a
@@ -211,6 +221,21 @@ pub struct FlexCanConfig<'a> {
     /// `PoweredClock::NormalEnabledDeepSleepDisabled` unless you want the FlexCAN to keep running through deep sleep.
     #[cfg(not(feature = "_mcxn"))]
     pub power: PoweredClock,
+
+    /// Wake from Deep Sleep on bus activity, losing the frame that wakes
+    /// the chip (async driver only; `None` keeps the chip out of Deep Sleep
+    /// for the driver's lifetime).
+    ///
+    /// With `Some(window)` the driver holds no wake guard while the bus is
+    /// quiet. A dominant edge on RX wakes the chip from Deep Sleep through
+    /// FlexCAN self wake-up; FlexCAN then resynchronizes on 11 recessive
+    /// bits, so the frame in progress is not received. The chip stays awake
+    /// until the bus has been quiet for `window`: each wake-up, received
+    /// frame and completed transmission restarts it, and a pending
+    /// `receive` lets the chip sleep again when it expires. A transmission
+    /// keeps the chip awake until it completes.
+    #[cfg(feature = "_mcxn")]
+    pub wake_on_bus: Option<embassy_time::Duration>,
 }
 
 impl<'a> Default for FlexCanConfig<'a> {
@@ -240,6 +265,8 @@ impl<'a> Default for FlexCanConfig<'a> {
             clock_div: Div8::no_div(),
             #[cfg(not(feature = "_mcxn"))]
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
+            #[cfg(feature = "_mcxn")]
+            wake_on_bus: None,
         }
     }
 }
@@ -357,6 +384,10 @@ pub(crate) struct Info {
 
     /// Stores the descriptors for the TX and RX pins.
     pub pins: halves::Pins,
+
+    /// Self wake-up from Deep Sleep on bus activity.
+    #[cfg(feature = "_mcxn")]
+    pub bus_wake: bus_wake::BusWake,
 }
 
 /// Errors that can arise when disabling/dropping the FlexCAN peripheral.
@@ -395,6 +426,8 @@ impl Info {
 
     /// Resets software state that persists across driver constructions.
     pub(crate) fn reset(&'static self) {
+        #[cfg(feature = "_mcxn")]
+        self.bus_wake.forget();
         self.rx_sender.lock(|sender| sender.set(None));
         self.tx_waker.wake();
         self.tx_available.store(0, Ordering::Relaxed);
@@ -432,6 +465,11 @@ impl Info {
             w.set_boffint(true);
             w.set_boffdoneint(true);
         });
+        #[cfg(feature = "_mcxn")]
+        {
+            bus_wake::disable(self.control.regs());
+            self.bus_wake.forget();
+        }
 
         self.rx_sender.lock(|sender| sender.set(None));
         self.tx_waker.wake();
@@ -631,6 +669,8 @@ impl<M: Mode> Drop for FlexCanRx<'_, M> {
             w.set_erfovfie(false);
         });
         self.info.rx_sender.lock(|sender| sender.set(None));
+        #[cfg(feature = "_mcxn")]
+        self.info.bus_wake.stop_rx();
 
         let last = self.info.halves.set_inactive_fetch_last(halves::Half::Rx);
         if last {
@@ -876,7 +916,8 @@ fn init<'d, T: Instance>(
             .map_err(InitError::ClockSetup)?
     };
     let src_clk_hz = parts.freq;
-    let _wake_guard = parts.wake_guard;
+    #[cfg_attr(not(feature = "_mcxn"), allow(unused_mut))]
+    let mut _wake_guard = parts.wake_guard;
     let peripheral_rollback = DropGuard::new((), |()| match info.disable_peripheral() {
         Ok(()) => (),
         Err(_err) => {
@@ -948,6 +989,12 @@ fn init<'d, T: Instance>(
     };
     info.tdc.store(tdc, Ordering::Relaxed);
     functions::apply_operating_mode(info, config.mode);
+
+    #[cfg(feature = "_mcxn")]
+    if let Some(window) = config.wake_on_bus {
+        info.bus_wake.enable(info.control.regs(), window);
+        _wake_guard = None;
+    }
 
     // Every message buffer is for transmission (all but 5 and 15; see
     // `Info::tx_all`), so this isn't something the user should be able to configure.
