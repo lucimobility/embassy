@@ -72,6 +72,7 @@ pub(crate) fn enable_flexcomm<T: Instance>(
             crate::clocks::periph_helpers::FlexcommFunction::I2c,
             source,
             div,
+            Some(crate::clocks::PoweredClock::NormalEnabledDeepSleepDisabled),
         )
     }
 }

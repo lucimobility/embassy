@@ -324,6 +324,97 @@ impl<'d> Freqme<'d, Blocking> {
     }
 }
 
+/// The result of [`Freqme::trim_firc`].
+#[cfg(feature = "_mcxn")]
+#[derive(Debug, Copy, Clone)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct FircTrim {
+    /// FIRC before trimming, in Hz.
+    pub before_hz: u32,
+    /// FIRC after trimming, in Hz.
+    pub after_hz: u32,
+    /// `FIRCTRIM[TRIMFINE]` as the boot ROM left it.
+    pub factory_fine: u8,
+    /// `FIRCTRIM[TRIMFINE]` now.
+    pub fine: u8,
+}
+
+#[cfg(feature = "_mcxn")]
+impl<'d> Freqme<'d, Blocking> {
+    /// Trim FIRC (`fro_hf`, 48 MHz) against the 32.768 kHz crystal by
+    /// adjusting `FIRCTRIM[TRIMFINE]`, in about 0.5 s.
+    ///
+    /// FIRC is specified to 2% from -20 to 85 °C untrimmed; a trim holds only
+    /// at the temperature it was made at, so call this again as the
+    /// temperature changes. The trim lasts until the next reset, which
+    /// reloads the factory value. FIRC and OSC32K must be running.
+    ///
+    /// The search stays within 32 steps of the factory value, and if FIRC is
+    /// ever measured outside 47 to 49 MHz it restores the factory value and
+    /// returns [`Error::AboveMaximum`] or [`Error::BelowMinimum`]: FIRC may
+    /// be driving the CPU at 1.0 V, where 50 MHz is the limit. The driver's
+    /// configuration is left for these measurements: Osc32k against FroHf
+    /// over 2^11 reference cycles.
+    pub fn trim_firc(&mut self) -> Result<FircTrim, Error> {
+        use crate::clocks::{firc_trim_fine, set_firc_trim_fine};
+        const TARGET: u32 = 48_000_000;
+        let mut config = Config::default();
+        config.reference = ClockSource::Osc32k;
+        config.target = ClockSource::FroHf;
+        config.reference_scale =
+            ReferenceScale::new(11).ok_or(Error::ClockSetup(crate::clocks::ClockError::InvalidConfig))?;
+        embassy_embedded_hal::SetConfig::set_config(self, &config)?;
+
+        let factory = firc_trim_fine();
+        let measure = |this: &mut Self, fine: u8| -> Result<u32, Error> {
+            set_firc_trim_fine(fine);
+            let hz = this
+                .blocking_measure()?
+                .frequency_hz()
+                .map_err(|_| Error::BelowMinimum)?;
+            if hz > 49_000_000 {
+                set_firc_trim_fine(factory);
+                return Err(Error::AboveMaximum);
+            }
+            if hz < 47_000_000 {
+                set_firc_trim_fine(factory);
+                return Err(Error::BelowMinimum);
+            }
+            Ok(hz)
+        };
+        let before = measure(self, factory)?;
+        let (mut lo, mut hi) = (factory.saturating_sub(32), factory.saturating_add(32));
+        let hz_lo = measure(self, lo)?;
+        let hz_hi = measure(self, hi)?;
+        let rising = hz_hi >= hz_lo;
+        let mut best = (factory, before);
+        for (fine, hz) in [(lo, hz_lo), (hi, hz_hi)] {
+            if hz.abs_diff(TARGET) < best.1.abs_diff(TARGET) {
+                best = (fine, hz);
+            }
+        }
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            let hz = measure(self, mid)?;
+            if hz.abs_diff(TARGET) < best.1.abs_diff(TARGET) {
+                best = (mid, hz);
+            }
+            if (hz < TARGET) == rising {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        set_firc_trim_fine(best.0);
+        Ok(FircTrim {
+            before_hz: before,
+            after_hz: best.1,
+            factory_fine: factory,
+            fine: best.0,
+        })
+    }
+}
+
 #[cfg(not(feature = "_mcxn"))]
 impl<'d> Freqme<'d, Async> {
     /// Create an interrupt-driven driver with its FREQME interrupt binding.

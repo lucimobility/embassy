@@ -6,7 +6,6 @@ use embassy_hal_internal::atomic_ring_buffer::RingBuffer;
 use embassy_hal_internal::{Peri, PeripheralType};
 use maitake_sync::WaitCell;
 
-#[cfg(not(feature = "_mcxn"))]
 use crate::clocks::PoweredClock;
 #[cfg(feature = "_mcxn")]
 use crate::clocks::periph_helpers::Div8;
@@ -727,8 +726,10 @@ impl core::error::Error for Error {}
 /// Lpuart config
 #[derive(Clone, Copy)]
 pub struct Config {
-    /// Power state required for this peripheral
-    #[cfg(not(feature = "_mcxn"))]
+    /// Power state required for this peripheral. On MCXN,
+    /// [`PoweredClock::AlwaysEnabled`] keeps the source running in Deep
+    /// Sleep instead of holding a wake guard, so a receiver can wait for its
+    /// first byte with the chip in Deep Sleep, and that byte wakes it.
     pub power: PoweredClock,
     /// Clock source
     pub source: LpuartClockSel,
@@ -785,7 +786,6 @@ impl Default for Config {
             rx_idle_config: IdleConfig::Idle1,
             #[cfg(not(feature = "_mcxn"))]
             swap_txd_rxd: false,
-            #[cfg(not(feature = "_mcxn"))]
             power: PoweredClock::NormalEnabledDeepSleepDisabled,
             #[cfg(not(feature = "_mcxn"))]
             source: LpuartClockSel::FroLfDiv,
@@ -1021,6 +1021,7 @@ impl<'a, M: Mode> Lpuart<'a, M> {
                 function,
                 config.source,
                 config.div,
+                Some(config.power),
             )
             .map_err(Error::ClockSetup)?
         };

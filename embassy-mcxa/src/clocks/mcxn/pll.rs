@@ -82,6 +82,42 @@ pub(super) fn configure_firc_48m() -> Result<(), ClockError> {
     wait(ClockPhase::Firc, || csr.read().fircvld())
 }
 
+/// `FIRCTRIM[TRIMFINE]`, FIRC's fine trim. The boot ROM loads it, with the
+/// rest of `FIRCTRIM`, from IFR on every reset.
+pub(crate) fn firc_trim_fine() -> u8 {
+    (pac::SCG0.firctrim().read().0 & 0xff) as u8
+}
+
+/// Write `FIRCTRIM[TRIMFINE]` (writes are protected by `TRIM_LOCK`).
+pub(crate) fn set_firc_trim_fine(fine: u8) {
+    let scg = pac::SCG0;
+    critical_section::with(|_| {
+        scg.trim_lock().write(|w| {
+            w.set_trim_lock_key(TRIM_LOCK_KEY);
+            w.set_trim_unlock(true);
+        });
+        scg.firctrim().modify(|w| w.0 = (w.0 & !0xff) | u32::from(fine));
+    });
+}
+
+/// Stop FIRC, which the boot ROM leaves running. FIRC must not drive
+/// `main_clk` or PLL0.
+pub(super) fn stop_firc() -> Result<(), ClockError> {
+    let csr = pac::SCG0.firccsr();
+    if csr.read().lk() {
+        csr.modify(|w| w.set_lk(false));
+        if csr.read().lk() {
+            return Err(ClockError::InvalidReadback(ClockPhase::Firc));
+        }
+    }
+    csr.modify(|w| {
+        w.set_firc_sclk_periph_en(false);
+        w.set_firc_fclk_periph_en(false);
+        w.set_fircen(false);
+    });
+    Ok(())
+}
+
 /// Bring PLL0 up at 150 MHz from `source` and wait for lock.
 ///
 /// The source must be running: FIRC at 48 MHz with `FIRC_SCLK_PERIPH_EN` set,

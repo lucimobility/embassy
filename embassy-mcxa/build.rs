@@ -69,13 +69,6 @@ fn main() {
         cfgs.enable("mcxn_clkout");
     }
 
-    if is_mcxn() {
-        assert!(
-            env::var_os("CARGO_FEATURE_EXECUTOR_PLATFORM").is_none(),
-            "MCXN currently requires embassy-executor/platform-cortex-m, not executor-platform"
-        );
-    }
-
     let mut generated = vec![
         generate_peripherals_call(),
         generate_interrupt_mod_call(),

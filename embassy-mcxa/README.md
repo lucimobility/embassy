@@ -118,6 +118,40 @@ while it exists. Input pin traits are generated from the PAC metadata (CMP0's
 positive input 5. Round-robin scanning, DMA and the output pin are not
 supported.
 
+`MainClock` selects FRO12M at 12 MHz, FIRC at 48 MHz or PLL0 at 150 MHz. `init`
+sets the core rail to the lowest voltage the profile supports (1.0 V for FRO12M
+and FIRC, 1.2 V for PLL0; `ClocksConfig::core_voltage` asks for more), the flash
+wait states to exactly what that voltage and frequency need, and the SRAM timing
+to match, raising or lowering them in the order RM 37.3.2 gives: `ACTIVE_CFG`
+resets only on a power-on reset, so a 150 MHz boot leaves 1.2 V for the next.
+With FRO12M, FIRC (`fro_hf`) is stopped unless `ClocksConfig::fro_hf` or
+`fro_hf_div` asks for it. `Freqme::trim_firc` trims FIRC against OSC32K by
+adjusting `FIRCTRIM[TRIMFINE]` (steps of about 450 ppm), until the next
+reset; the SCG's automatic FIRC trim works only in FIRC's 144 MHz range.
+`init` also stops the clocks the boot ROM leaves running for
+CPU1, ELS, PKC and PKC RAM, and DMA1 is clocked only once one of its channels
+is taken.
+
+`ClocksConfig::core_sleep` selects how CPU0 idles: WFE with the core clocked
+(the default, which keeps a debugger attached), WFE with the core clock gated
+and the flash in doze (ERR051993 requires `FLASHDOZE` whenever the core clock
+gates), or Deep Sleep through the HAL's `executor-platform` executor. Deep
+Sleep is entered whenever no `WakeGuard` is held; drivers whose clocks stop in
+Deep Sleep hold one for their lifetime, the LPSPI controller only while an
+async operation runs, and an LPUART configured with
+`power: PoweredClock::AlwaysEnabled` keeps its source running instead, so its
+receiver can wake the chip (checked at 921600 baud). GPIO edges wake it too.
+`ClocksConfig::deep_sleep` can keep FRO12M or FIRC running and selects an
+experimental DCDC pulse-refresh mode; `disable_voltage_detectors` turns the
+Active-mode LVD and HVD off. In Deep Sleep the regulators drop to 1.0 V at low
+drive strength with the bandgap and voltage detectors off; with the rail at
+1.0 V each entry raises it to 1.1 V first, ERR051704's workaround. PLL0, FIRC
+and SOSC restart by themselves on wake-up; FRO12M keeps running with the
+OSTIMER time driver, and the LPTMR time driver keeps time from FRO16K or
+OSC32K. WWDT0 counts `clk_1m`, so it keeps counting in Deep Sleep while
+FRO12M runs and pauses while it does not. Deep Sleep powers the debug port
+down, so a probe has to attach again afterwards.
+
 The clock profile can start the system oscillator (`ClocksConfig::sosc`, 16 to
 66 MHz, crystal or external clock), which drives `clk_in` and can be PLL0's
 reference (`MainClock::Pll0At150mFromSosc`, for a multiple of 6 MHz such as the
@@ -139,7 +173,7 @@ The enhanced RX FIFO receives, timestamped when the frame leaves the FIFO.
 `FlexCanConfig::mode` and `FlexCan::set_operating_mode` select normal,
 listen-only or internal loopback operation; `error_mode` and `error_counters`
 report the bus state, and bus-off recovery is automatic. With
-`FlexCanConfig::fd` the controller runs ISO CAN FD with seven 64-byte transmit
+`FlexCanConfig::fd` the controller runs ISO CAN FD with six 64-byte transmit
 buffers, frames of up to 64 bytes and the bit rate switch.
 
 FlexSPI0 uses the FlexSPI NOR driver, clocked from PLL0 or FRO_HF through the
@@ -151,12 +185,10 @@ the driver uses at most four.
 
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
-other chip selections. Use the ordinary
-`embassy-executor/platform-cortex-m` executor; the HAL's `executor-platform`
-and `time-driver-lptmr` features are not supported on MCXN.
+other chip selections. Power Down and Deep Power Down are not supported.
 
-The clock setup retains inherited flash wait states, RAM ECC settings and
-security/calibration state. Nominal clock frequencies are checked through
+The clock setup retains inherited RAM ECC settings and security/calibration
+state. Nominal clock frequencies are checked through
 source/divider register readback, not measured by an independent reference.
 
 GPIO/PORT clocks are enabled without resetting the whole blocks, retaining

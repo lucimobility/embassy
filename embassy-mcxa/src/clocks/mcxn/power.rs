@@ -6,8 +6,10 @@
 //! NXP's `BOARD_BootClock*` functions do; the regulator transient is smaller
 //! with the core on a slow clock.
 //!
-//! The rail is only ever raised. Lowering needs the mirrored order and
-//! interacts with the voltage detectors, and nothing here needs it.
+//! Lowering mirrors it (RM 37.3.2): with `main_clk` already slow, set the
+//! flash wait states, retime the SRAM, then lower the rail. `ACTIVE_CFG`
+//! resets only on a power-on reset, so a profile that wants a lower rail than
+//! an earlier boot left has to lower it.
 
 use super::{ClockError, ClockPhase, wait};
 use crate::pac;
@@ -25,7 +27,7 @@ pub enum CoreVoltage {
 }
 
 impl CoreVoltage {
-    const fn from_bits(bits: u8) -> Option<Self> {
+    pub(super) const fn from_bits(bits: u8) -> Option<Self> {
         match bits {
             1 => Some(Self::Mid),
             2 => Some(Self::Normal),
@@ -34,7 +36,7 @@ impl CoreVoltage {
         }
     }
 
-    const fn bits(self) -> u8 {
+    pub(super) const fn bits(self) -> u8 {
         match self {
             Self::Mid => 1,
             Self::Normal => 2,
@@ -133,51 +135,56 @@ pub(super) fn disable_glitch_reset() {
     pac::GDET1.gdet_enable1().write(|w| w.0 = 0);
 }
 
-/// Raise the enabled core regulators to at least `target`, at normal drive
-/// strength, DCDC first as in `BOARD_BootClockPLL150M`.
-pub(super) fn raise_core_voltage(target: CoreVoltage) -> Result<(), ClockError> {
+/// Set the enabled core regulators to exactly `target`, at normal drive
+/// strength, in either direction. Lowering must follow the flash and SRAM
+/// steps of RM 37.3.2, and the voltage detectors' thresholds follow
+/// `CORELDO_VDD_LVL`, which moves with the rail.
+pub(super) fn set_core_voltage(target: CoreVoltage) -> Result<(), ClockError> {
     let spc = pac::SPC0;
     let cntrl = spc.cntrl().read();
-    let dcdc_en = cntrl.dcdc_en();
-    let coreldo_en = cntrl.coreldo_en();
+    let (dcdc_en, coreldo_en) = (cntrl.dcdc_en(), cntrl.coreldo_en());
     if !dcdc_en && !coreldo_en {
         return Err(ClockError::InvalidReadback(ClockPhase::CoreVoltage));
     }
     let not_busy = || !spc.sc().read().busy();
     wait(ClockPhase::CoreVoltage, not_busy)?;
-
-    // A reserved level reads as None and is raised from the lowest one.
-    let level = |current: u8| CoreVoltage::from_bits(current).unwrap_or(CoreVoltage::Mid).max(target);
-    if dcdc_en {
-        let level = level(spc.active_cfg().read().dcdc_vdd_lvl().to_bits());
-        spc.active_cfg().modify(|w| {
-            w.set_dcdc_vdd_lvl(level.bits().into());
-            w.set_dcdc_vdd_ds(DCDC_DS_NORMAL.into());
-        });
-        wait(ClockPhase::CoreVoltage, not_busy)?;
-    }
-    if coreldo_en {
-        // LDO_CORE changes level only at normal drive strength (RM 37.7.8).
-        let level = level(spc.active_cfg().read().coreldo_vdd_lvl().to_bits());
-        spc.active_cfg().modify(|w| {
-            w.set_coreldo_vdd_lvl(level.bits().into());
-            w.set_coreldo_vdd_ds(CORELDO_DS_NORMAL);
-        });
-        wait(ClockPhase::CoreVoltage, not_busy)?;
-    }
+    // LDO_CORE changes level only at normal drive strength (RM 37.7.8). The
+    // RM asks for both levels to match even when one regulator is off.
+    spc.active_cfg().modify(|w| {
+        w.set_dcdc_vdd_lvl(target.bits().into());
+        w.set_dcdc_vdd_ds(DCDC_DS_NORMAL.into());
+        w.set_coreldo_vdd_lvl(target.bits().into());
+        w.set_coreldo_vdd_ds(CORELDO_DS_NORMAL);
+    });
+    wait(ClockPhase::CoreVoltage, not_busy)?;
     Ok(())
 }
 
-/// Raise `FMU0.FCTRL[RWSC]` to at least `rwsc`.
-///
-/// `RWSC` has no specified reset value (the BootROM sets it), and more wait
-/// states than needed are always safe, so a higher inherited value is kept.
-pub(super) fn raise_flash_wait_states(rwsc: u8) {
-    pac::FMU0.fctrl().modify(|w| {
-        if w.rwsc() < rwsc {
-            w.set_rwsc(rwsc);
-        }
+/// Start moving the enabled core regulators to `level` without waiting for
+/// `SC[BUSY]` to clear. The caller must be able to run at either voltage
+/// meanwhile, and wait for `SC[BUSY]` before the next SPC change.
+pub(super) fn start_core_voltage(level: CoreVoltage) {
+    pac::SPC0.active_cfg().modify(|w| {
+        w.set_dcdc_vdd_lvl(level.bits().into());
+        w.set_coreldo_vdd_lvl(level.bits().into());
     });
+}
+
+/// Turn off the Active-mode LVD and HVD of the core, system and I/O
+/// supplies (`ACTIVE_CFG[29:24]`).
+pub(super) fn disable_active_voltage_detectors() -> Result<(), ClockError> {
+    let spc = pac::SPC0;
+    let not_busy = || !spc.sc().read().busy();
+    wait(ClockPhase::CoreVoltage, not_busy)?;
+    spc.active_cfg().modify(|w| w.0 &= !(0x3f << 24));
+    wait(ClockPhase::CoreVoltage, not_busy)
+}
+
+/// Set `FMU0.FCTRL[RWSC]` to exactly `rwsc`. More wait states than the
+/// clock needs are safe; fewer are not, so lower the count only once the
+/// clock is at or below the rate it is meant for.
+pub(super) fn set_flash_wait_states(rwsc: u8) {
+    pac::FMU0.fctrl().modify(|w| w.set_rwsc(rwsc));
     cortex_m::asm::dsb();
     cortex_m::asm::isb();
 }

@@ -158,21 +158,12 @@ pub(crate) fn init() {
 
     // Enable DMA1 clock, release reset, and configure its management page.
     // Without this, any access to the DMA1 TCD registers faults because the
-    // peripheral is unclocked and held in reset.
-    #[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
+    // peripheral is unclocked and held in reset. On MCXN this waits for the
+    // first DMA1 channel instead: the clock costs about 0.4 mA while idle.
+    #[cfg(feature = "_mcxa5xx")]
     {
-        #[cfg(not(feature = "_mcxn"))]
         let _ = unsafe { enable_and_reset::<DMA1>(&NoConfig) };
-        #[cfg(feature = "_mcxn")]
-        let _ = unsafe { <DMA1 as crate::clocks::Gate>::initialize() };
-
-        pac::DMA1.mp_csr().modify(|w| {
-            w.set_edbg(true);
-            w.set_erca(true);
-            w.set_halt(false);
-            w.set_gclc(true);
-            w.set_gmrc(true);
-        });
+        configure_dma1();
     }
 
     // Enable all DMA request lines for non-secure access.
@@ -180,6 +171,31 @@ pub(crate) fn init() {
     for sec_gp_i in 0..=9 {
         crate::pac::AHBSC.sec_gp_reg(sec_gp_i).write(|w| w.0 = 0xffff_ffff);
     }
+}
+
+/// Configure DMA1's management page, as `init` does DMA0's.
+#[cfg(any(feature = "_mcxa5xx", feature = "_mcxn"))]
+fn configure_dma1() {
+    pac::DMA1.mp_csr().modify(|w| {
+        w.set_edbg(true);
+        w.set_erca(true);
+        w.set_halt(false);
+        w.set_gclc(true);
+        w.set_gmrc(true);
+    });
+}
+
+/// Clock and configure DMA1 the first time one of its channels is taken.
+#[cfg(feature = "_mcxn")]
+fn ensure_dma1() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    critical_section::with(|_| {
+        if !STARTED.load(Ordering::Relaxed) {
+            let _ = unsafe { <DMA1 as crate::clocks::Gate>::initialize() };
+            configure_dma1();
+            STARTED.store(true, Ordering::Relaxed);
+        }
+    });
 }
 
 /// DMA transfer priority.
@@ -849,6 +865,10 @@ impl<'a> DmaChannel<'a> {
     /// Note: DMA is initialized during `hal::init()` via `dma::init()`.
     #[inline]
     pub fn new<C: Channel>(channel: embassy_hal_internal::Peri<'a, C>) -> Self {
+        #[cfg(feature = "_mcxn")]
+        if channel.dma() == 1 {
+            ensure_dma1();
+        }
         unsafe {
             cortex_m::peripheral::NVIC::unmask(channel.interrupt());
         }

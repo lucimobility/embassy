@@ -67,6 +67,8 @@ pub(crate) fn enable_flexcomm<T: Instance>(
             crate::clocks::periph_helpers::FlexcommFunction::Spi,
             source,
             div,
+            // The controller holds a guard only while a transfer runs.
+            None,
         )
     }
 }

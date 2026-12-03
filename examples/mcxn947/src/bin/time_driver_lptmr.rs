@@ -1,5 +1,5 @@
 //! The LPTMR time driver on the FRDM-MCXN947. Build it with
-//! `--no-default-features --features time-lptmr`.
+//! `--no-default-features --features time-lptmr,default-executor`.
 //!
 //! The CPU runs at 150 MHz from PLL0 on the 24 MHz crystal, so the DWT cycle
 //! counter is a crystal-accurate reference. With OSC32K started, the driver

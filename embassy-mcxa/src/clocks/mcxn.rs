@@ -1,38 +1,50 @@
-//! MCXN clock support for CPU0, without deep sleep.
+//! MCXN clock support for CPU0.
 //!
 //! [`config::MainClock`] selects one of a fixed set of `main_clk` operating
-//! points. Each one fixes its source, core voltage and flash wait states
-//! together, so a frequency cannot be paired with a rail that does not support
-//! it. `clk_1m` runs at 1 MHz in every profile.
+//! points: FRO12 at 12 MHz, FIRC at 48 MHz, or PLL0 at 150 MHz. With
+//! `main_clk` parked on FRO12, `init` sets the core rail to the lowest voltage
+//! that supports the profile ([`config::ClocksConfig::core_voltage`] can ask
+//! for a higher one), the flash wait states to exactly what that voltage and
+//! frequency need, and the SRAM timing to match, in the order RM 37.3.2 gives
+//! for raising or for lowering. Then it starts the source and attaches it.
+//! `clk_1m` runs at 1 MHz in every profile.
 //!
-//! [`config::MainClock::Fro12m`] keeps the inherited supply and flash wait
-//! states. [`config::MainClock::Pll0At150m`] raises them: with `main_clk`
-//! parked on FRO12, it disables the glitch detectors' chip reset, raises the
-//! core rail to 1.2 V, sets three flash wait states, retimes the SRAM, brings
-//! up FIRC at 48 MHz and PLL0 at 150 MHz, then attaches PLL0 (RM 37.3.2).
+//! The boot ROM leaves the rail at 1.0 V, but `ACTIVE_CFG` resets only on a
+//! power-on reset, so a 150 MHz boot leaves 1.2 V behind for the next one.
+//! Changing the rail disables the glitch detectors' chip reset, as NXP's
+//! startup code does; the transient would otherwise reset the chip.
 
 use core::cell::RefCell;
 
-use cortex_m::peripheral::SCB;
-
 pub use self::power::CoreVoltage;
+pub use self::sleep::{PoweredClock, WakeGuard, active_wake_guards, deep_sleep_if_possible};
 use crate::pac;
 
 mod osc;
 mod pll;
 mod power;
+mod sleep;
 
 /// Configuration of the MCXN clock profile.
 pub mod config {
+    pub use super::sleep::CoreSleep;
+
     /// The source and rate of `main_clk`, and so of the CPU.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[non_exhaustive]
     pub enum MainClock {
-        /// FRO12 (SIRC) at 12 MHz, with the inherited core voltage and flash
-        /// wait states.
+        /// FRO12 (SIRC) at 12 MHz, at 1.0 V with no flash wait states. FIRC,
+        /// and so `fro_hf`, is stopped unless
+        /// [`ClocksConfig::fro_hf`] or [`ClocksConfig::fro_hf_div`] asks for
+        /// it; peripherals that select `fro_hf` (the default FlexSPI clock,
+        /// `AdcClockSel::FroHf`) then fail with
+        /// [`ClockError::SourceDisabled`](super::ClockError::SourceDisabled).
         #[default]
         Fro12m,
+        /// FIRC at 48 MHz, at 1.0 V with one flash wait state. `fro_hf` is
+        /// the same 48 MHz clock.
+        Firc48m,
         /// PLL0 at 150 MHz from FIRC at 48 MHz, with the core rail at 1.2 V
         /// (overdrive). FIRC, and so `fro_hf`, stays at 48 MHz.
         ///
@@ -54,6 +66,14 @@ pub mod config {
     pub struct ClocksConfig {
         /// What drives `main_clk`.
         pub main_clock: MainClock,
+        /// Keep FIRC running at 48 MHz for `fro_hf` with
+        /// [`MainClock::Fro12m`]. The other profiles run it anyway.
+        pub fro_hf: bool,
+        /// Run the core rail at this voltage instead of the lowest one the
+        /// profile supports (1.0 V for FRO12 and FIRC, 1.2 V for PLL0). A
+        /// voltage too low for the profile fails with
+        /// [`ClockError::InvalidConfig`](super::ClockError::InvalidConfig).
+        pub core_voltage: Option<super::CoreVoltage>,
         /// Run `fro_hf_div`, FIRC's 48 MHz output divided by this divisor
         /// (`FROHFDIV`), for peripherals that select it, such as
         /// [`FlexcommClockSel::FroHfDiv`](super::periph_helpers::FlexcommClockSel::FroHfDiv).
@@ -67,6 +87,36 @@ pub mod config {
         /// and `XTAL32K` P5_1) in normal mode. `None` leaves it as it is: VBAT
         /// keeps it running across resets.
         pub osc32k: Option<Osc32k>,
+        /// How deeply CPU0 sleeps when idle.
+        pub core_sleep: CoreSleep,
+        /// Deep Sleep options, used with [`CoreSleep::DeepSleep`].
+        pub deep_sleep: DeepSleepConfig,
+        /// Turn off the core, system and I/O supply voltage detectors (LVD and
+        /// HVD) in Active mode, which the boot ROM leaves on. They stay off
+        /// in Deep Sleep either way. Without them a sagging supply is not
+        /// caught before the brown-out reset.
+        pub disable_voltage_detectors: bool,
+    }
+
+    /// What keeps running in Deep Sleep, beyond what drivers ask for.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[non_exhaustive]
+    pub struct DeepSleepConfig {
+        /// Keep FRO12M, and so `clk_1m`, running in Deep Sleep. The OSTIMER
+        /// time driver always keeps it, and so does a driver set up with
+        /// [`PoweredClock::AlwaysEnabled`](super::PoweredClock::AlwaysEnabled)
+        /// on it.
+        pub keep_fro12m: bool,
+        /// Keep FIRC (`fro_hf`) and the bandgap running in Deep Sleep.
+        pub keep_firc: bool,
+        /// Experimental: run the DCDC in pulse refresh in Deep Sleep instead
+        /// of at low drive strength, recharging the rail every
+        /// `PULSE_REFRESH_CNT + 2` periods of the low-power reference clock
+        /// and leaving it unregulated in between (RM 37.3.4.1). Too long a
+        /// period lets the rail droop into a brown-out; check the current and
+        /// the rail on the board before relying on it.
+        pub dcdc_pulse_refresh: Option<u16>,
     }
 
     /// Internal load capacitance on one OSC32K pin, 0 to 30 pF in 2 pF steps
@@ -200,6 +250,10 @@ pub struct Clocks {
     pub clk_1m: Clock,
     /// PLL0's output, when the profile brought it up.
     pub pll0_clk: Option<Clock>,
+    /// FIRC's 48 MHz output (`fro_hf`), when FIRC runs: in the FIRC and PLL0
+    /// profiles, or with [`ClocksConfig::fro_hf`](config::ClocksConfig::fro_hf)
+    /// or [`ClocksConfig::fro_hf_div`](config::ClocksConfig::fro_hf_div) set.
+    pub fro_hf: Option<Clock>,
     /// FIRC's 48 MHz output through `FROHFDIV`, when configured.
     pub fro_hf_div: Option<Clock>,
     /// `clk_in`, from the system oscillator, when configured.
@@ -211,6 +265,8 @@ pub struct Clocks {
     /// The core rail voltage, as read back after initialization. `None` if
     /// the enabled regulator reports a reserved level.
     pub core_voltage: Option<CoreVoltage>,
+    /// How deeply CPU0 sleeps when idle.
+    pub core_sleep: config::CoreSleep,
 }
 
 /// Outcome of OSC32K setup against the oscillator retained in the VBAT
@@ -341,6 +397,8 @@ static CLOCKS: critical_section::Mutex<RefCell<Option<Clocks>>> = critical_secti
 
 // A finite polling budget, not a wall-clock timeout or an Embassy timer. No
 // initialized timer is available while switching the clocks that feed it.
+pub(crate) use pll::{firc_trim_fine, set_firc_trim_fine};
+
 /// FIRC's frequency, which is `fro_hf`, in every MCXN clock profile.
 #[cfg(mcxn_clkout)]
 pub(crate) const FIRC_48M_HZ: u32 = pll::FIRC_48M_HZ;
@@ -424,8 +482,56 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
             }),
         };
 
+        let osc32k_status = match &config.osc32k {
+            None => Osc32kStatus::NotRequested,
+            Some(osc32k) => osc::configure_osc32k(osc32k)?,
+        };
+        let osc32k = matches!(
+            osc32k_status,
+            Osc32kStatus::Requested | Osc32kStatus::Restarted | Osc32kStatus::LockedMismatch
+        )
+        .then_some(Clock { frequency: 32_768 });
+
+        // The rail and flash timing for the target, set while main_clk is
+        // parked on FRO12, which every voltage and wait-state count supports.
+        let target_hz = match config.main_clock {
+            config::MainClock::Fro12m => SIRC_HZ,
+            config::MainClock::Firc48m => pll::FIRC_48M_HZ,
+            config::MainClock::Pll0At150m | config::MainClock::Pll0At150mFromSosc => pll::PLL0_HZ,
+        };
+        let voltage = match config.core_voltage {
+            Some(v) => v,
+            None if target_hz <= power::max_system_clk_hz(CoreVoltage::Mid) => CoreVoltage::Mid,
+            None if target_hz <= power::max_system_clk_hz(CoreVoltage::Normal) => CoreVoltage::Normal,
+            None => CoreVoltage::Over,
+        };
+        let rwsc = power::flash_wait_states(voltage, target_hz).ok_or(ClockError::InvalidConfig)?;
+        let current = power::core_voltage().ok_or(ClockError::InvalidReadback(ClockPhase::CoreVoltage))?;
+        if voltage != current {
+            power::disable_glitch_reset();
+        }
+        if voltage > current {
+            power::set_core_voltage(voltage)?;
+            power::set_flash_wait_states(rwsc);
+            power::set_sram_voltage(voltage)?;
+        } else {
+            power::set_flash_wait_states(rwsc);
+            if voltage < current {
+                power::set_sram_voltage(voltage)?;
+                power::set_core_voltage(voltage)?;
+            }
+        }
+        if power::core_voltage() != Some(voltage) {
+            return Err(ClockError::InvalidReadback(ClockPhase::CoreVoltage));
+        }
+
         let (main_hz, scs, pll0_clk) = match config.main_clock {
             config::MainClock::Fro12m => (SIRC_HZ, SCS_SIRC, None),
+            config::MainClock::Firc48m => {
+                pll::configure_firc_48m()?;
+                attach(SCS_FIRC)?;
+                (pll::FIRC_48M_HZ, SCS_FIRC, None)
+            }
             config::MainClock::Pll0At150m | config::MainClock::Pll0At150mFromSosc => {
                 let source = match config.main_clock {
                     config::MainClock::Pll0At150mFromSosc => {
@@ -436,16 +542,6 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
                 if source.ndiv().is_none() {
                     return Err(ClockError::InvalidConfig);
                 }
-                let voltage = power::CoreVoltage::Over;
-                let rwsc = power::flash_wait_states(voltage, pll::PLL0_HZ)
-                    .ok_or(ClockError::InvalidReadback(ClockPhase::MainSource))?;
-                power::disable_glitch_reset();
-                power::raise_core_voltage(voltage)?;
-                if power::core_voltage().is_none_or(|v| power::max_system_clk_hz(v) < pll::PLL0_HZ) {
-                    return Err(ClockError::InvalidReadback(ClockPhase::CoreVoltage));
-                }
-                power::raise_flash_wait_states(rwsc);
-                power::set_sram_voltage(voltage)?;
                 pll::configure_firc_48m()?;
                 let hz = pll::configure_pll0_150m(source)?;
                 attach(SCS_PLL0)?;
@@ -453,32 +549,31 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
             }
         };
 
-        // Establish ordinary WFE idle, not A's deep-sleep/FLASHWAKE policy.
-        // As in the A clock driver, do not call Peripherals::steal(): it marks
-        // the core singleton as taken even if we only use its SCB field.
-        // SAFETY: SCB is a zero-sized handle containing only PhantomData.
-        // This temporary handle is used on the primary core inside a critical
-        // section solely for these two read-modify-write accessors. It does not
-        // escape initialization or reserve the application's core peripherals.
-        let mut scb: SCB = unsafe { core::mem::transmute(()) };
-        scb.clear_sleeponexit();
-        scb.clear_sleepdeep();
-        pac::CMC0.ckctrl().modify(|w| w.set_ckmode(0u8.into()));
-        pac::CMC0.flashcr().modify(|w| {
-            w.set_flashdis(false);
-            w.set_flashdoze(false);
+        gate_unused_clocks();
+        if config.disable_voltage_detectors {
+            power::disable_active_voltage_detectors()?;
+        }
+        sleep::configure(config.core_sleep, &config.deep_sleep)?;
+
+        // FIRC runs for the FIRC and PLL0 profiles. With FRO12 it runs only
+        // when asked for, directly or through `fro_hf_div`; otherwise it is
+        // stopped, as the boot ROM leaves it running.
+        let fro_hf_wanted = config.fro_hf || config.fro_hf_div.is_some();
+        if config.main_clock == config::MainClock::Fro12m {
+            if fro_hf_wanted {
+                // Safe while FRO12 drives main_clk.
+                pll::configure_firc_48m()?;
+            } else {
+                pll::stop_firc()?;
+            }
+        }
+        let fro_hf = (config.main_clock != config::MainClock::Fro12m || fro_hf_wanted).then_some(Clock {
+            frequency: pll::FIRC_48M_HZ,
         });
-        cortex_m::asm::dsb();
-        cortex_m::asm::isb();
 
         let fro_hf_div = match config.fro_hf_div {
             None => None,
             Some(div) => {
-                // The PLL0 profile already runs FIRC at 48 MHz. Otherwise it
-                // is set up here, which is safe while FRO12 drives main_clk.
-                if pll0_clk.is_none() {
-                    pll::configure_firc_48m()?;
-                }
                 // FROHFDIV has no RESET field, and a write clears HALT.
                 let reg = syscon.frohfdiv();
                 reg.write(|w| w.set_div(div.into_bits()));
@@ -491,16 +586,6 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
                 })
             }
         };
-
-        let osc32k_status = match &config.osc32k {
-            None => Osc32kStatus::NotRequested,
-            Some(osc32k) => osc::configure_osc32k(osc32k)?,
-        };
-        let osc32k = matches!(
-            osc32k_status,
-            Osc32kStatus::Requested | Osc32kStatus::Restarted | Osc32kStatus::LockedMismatch
-        )
-        .then_some(Clock { frequency: 32_768 });
 
         let divider = syscon.ahbclkdiv().read();
         let slow = syscon.slowclkdiv().read();
@@ -517,20 +602,41 @@ pub fn init(config: config::ClocksConfig) -> Result<(), ClockError> {
             slow_clk: Clock { frequency: system / 4 },
             clk_1m: Clock { frequency: 1_000_000 },
             pll0_clk,
+            fro_hf,
             fro_hf_div,
             clk_in,
             osc32k,
             osc32k_status,
             core_voltage: power::core_voltage(),
+            core_sleep: config.core_sleep,
         });
         Ok(())
     })
+}
+
+/// Stop clocks that the boot ROM leaves running and nothing in the HAL needs
+/// until a driver asks for them: CPU1 (held in reset), ELS, PKC and PKC RAM.
+/// Together these cost about 0.3 mA. The ELS driver enables its own clock.
+fn gate_unused_clocks() {
+    let syscon = pac::SYSCON0;
+    #[cfg(not(feature = "_mcxn2xx"))]
+    {
+        // PROT key 0xC0C4; CPU1RSTEN (bit 5) kept, CPU1CLKEN (bit 3) clear.
+        syscon.cpuctrl().write(|w| w.0 = 0xc0c4_0020);
+    }
+    syscon.ahbclkctrl2().modify(|w| {
+        w.set_els(false);
+        w.set_pkc(false);
+    });
+    syscon.ahbclkctrl1().modify(|w| w.set_pkc_ram(false));
 }
 
 /// FRO12 (SIRC) rate.
 const SIRC_HZ: u32 = 12_000_000;
 /// `RCCR[SCS]`/`CSR[SCS]` value for SIRC.
 const SCS_SIRC: u8 = 2;
+/// `RCCR[SCS]`/`CSR[SCS]` value for FIRC.
+const SCS_FIRC: u8 = 3;
 /// `RCCR[SCS]`/`CSR[SCS]` value for PLL0.
 const SCS_PLL0: u8 = 5;
 
@@ -710,7 +816,7 @@ pub mod periph_helpers {
     pub struct PreEnableParts {
         /// The frequency fed into the peripheral after source selection and division.
         pub freq: u32,
-        /// Always `None`: the MCXN clock profile has no deep-sleep support.
+        /// Held for the driver's lifetime when its clock stops in Deep Sleep.
         pub wake_guard: Option<super::WakeGuard>,
     }
 
@@ -816,7 +922,7 @@ pub mod periph_helpers {
         fn freq(self) -> Result<u32, ClockError> {
             match self {
                 Self::Fro12m => Ok(12_000_000),
-                Self::FroHf => super::with_clocks(|c| c.pll0_clk.is_some() || c.fro_hf_div.is_some())
+                Self::FroHf => super::with_clocks(|c| c.fro_hf.is_some())
                     .filter(|&running| running)
                     .map(|_| super::pll::FIRC_48M_HZ)
                     .ok_or(ClockError::SourceDisabled),
@@ -890,7 +996,7 @@ pub mod periph_helpers {
 
         Ok(PreEnableParts {
             freq: source_hz / div.into_divisor(),
-            wake_guard: None,
+            wake_guard: Some(super::WakeGuard::new()),
         })
     }
 
@@ -925,7 +1031,7 @@ pub mod periph_helpers {
                 Self::Pll0 => super::with_clocks(|c| c.pll0_clk.map(|c| c.frequency))
                     .flatten()
                     .ok_or(ClockError::SourceDisabled),
-                Self::FroHf => super::with_clocks(|c| c.pll0_clk.is_some() || c.fro_hf_div.is_some())
+                Self::FroHf => super::with_clocks(|c| c.fro_hf.is_some())
                     .filter(|&running| running)
                     .map(|_| super::pll::FIRC_48M_HZ)
                     .ok_or(ClockError::SourceDisabled),
@@ -967,7 +1073,7 @@ pub mod periph_helpers {
 
         Ok(PreEnableParts {
             freq: source_hz / div.into_divisor(),
-            wake_guard: None,
+            wake_guard: Some(super::WakeGuard::new()),
         })
     }
 
@@ -1006,7 +1112,7 @@ pub mod periph_helpers {
             ),
             FlexspiClockSel::FroHf => (
                 3,
-                super::with_clocks(|c| c.pll0_clk.is_some() || c.fro_hf_div.is_some())
+                super::with_clocks(|c| c.fro_hf.is_some())
                     .filter(|&running| running)
                     .map(|_| super::pll::FIRC_48M_HZ)
                     .ok_or(ClockError::SourceDisabled)?,
@@ -1029,7 +1135,7 @@ pub mod periph_helpers {
         unsafe { G::initialize()? };
         Ok(PreEnableParts {
             freq: source_hz / div.into_divisor(),
-            wake_guard: None,
+            wake_guard: Some(super::WakeGuard::new()),
         })
     }
 
@@ -1064,7 +1170,7 @@ pub mod periph_helpers {
                 Self::ClkIn => super::with_clocks(|c| c.clk_in.map(|c| c.frequency))
                     .flatten()
                     .ok_or(ClockError::SourceDisabled),
-                Self::FroHf => super::with_clocks(|c| c.pll0_clk.is_some() || c.fro_hf_div.is_some())
+                Self::FroHf => super::with_clocks(|c| c.fro_hf.is_some())
                     .filter(|&running| running)
                     .map(|_| super::pll::FIRC_48M_HZ)
                     .ok_or(ClockError::SourceDisabled),
@@ -1112,7 +1218,7 @@ pub mod periph_helpers {
 
         Ok(PreEnableParts {
             freq: source_hz / div.into_divisor(),
-            wake_guard: None,
+            wake_guard: Some(super::WakeGuard::new()),
         })
     }
 
@@ -1197,6 +1303,8 @@ pub mod periph_helpers {
         }
         Ok(PreEnableParts {
             freq: source_hz / div.into_divisor(),
+            // WWDT0 runs from clk_1m, and the watchdog should not keep the
+            // chip out of Deep Sleep.
             wake_guard: None,
         })
     }
@@ -1243,6 +1351,9 @@ pub mod periph_helpers {
         Osc32k,
         /// The CPU and system clock.
         SystemClk,
+        /// FIRC's output, `fro_hf` (48 MHz). Requires FIRC to run
+        /// (`Clocks::fro_hf`).
+        FroHf,
     }
 
     /// The signal FREQME measures; the same inputs as the reference.
@@ -1257,6 +1368,7 @@ pub mod periph_helpers {
                 Self::Fro12m => 1,
                 Self::Osc32k => 4,
                 Self::SystemClk => 5,
+                Self::FroHf => 2,
             }
         }
 
@@ -1266,6 +1378,7 @@ pub mod periph_helpers {
                 Self::Fro12m => Some(12_000_000),
                 Self::Osc32k => c.osc32k.map(|c| c.frequency),
                 Self::SystemClk => Some(c.cpu_system_clk.frequency),
+                Self::FroHf => c.fro_hf.map(|c| c.frequency),
             })
             .flatten()
             .ok_or(ClockError::SourceDisabled)
@@ -1290,6 +1403,10 @@ pub mod periph_helpers {
         // INPUTMUX's FREQME inputs among them.
         if reference == FreqmeClockSel::Fro12m || target == FreqmeClockSel::Fro12m {
             pac::SYSCON0.clock_ctrl().modify(|w| w.set_fro12mhz_ena(true));
+        }
+        // CLOCK_CTRL[FRO_HF_ENA] does the same for FIRC's output.
+        if reference == FreqmeClockSel::FroHf || target == FreqmeClockSel::FroHf {
+            pac::SYSCON0.clock_ctrl().modify(|w| w.set_fro_hf_ena(true));
         }
         // INPUTMUX's register clock is AHBCLKCTRL0[MUX]. Enable it without a
         // reset: other INPUTMUX selections may be in use.
@@ -1479,6 +1596,7 @@ pub mod periph_helpers {
         function: FlexcommFunction,
         source: FlexcommClockSel,
         div: Div8,
+        power: Option<super::PoweredClock>,
     ) -> Result<(PreEnableParts, FlexcommOwner), ClockError> {
         let source_hz = source.freq()?;
         let claim = claim_flexcomm(index, function)?;
@@ -1536,15 +1654,18 @@ pub mod periph_helpers {
         Ok((
             PreEnableParts {
                 freq: source_hz / div.into_divisor(),
-                wake_guard: None,
+                // `None`: the driver holds guards only while it is busy.
+                wake_guard: power.and_then(|power| {
+                    super::sleep::guard_for(
+                        power,
+                        match source {
+                            FlexcommClockSel::Fro12m => super::sleep::DeepSleepSource::Fro12m,
+                            FlexcommClockSel::FroHfDiv => super::sleep::DeepSleepSource::Firc,
+                        },
+                    )
+                }),
             },
             owner,
         ))
     }
 }
-
-/// A token that keeps the core out of deep sleep.
-///
-/// The MCXN clock profile does not enter deep sleep, so no driver ever holds one.
-#[derive(Clone)]
-pub enum WakeGuard {}
