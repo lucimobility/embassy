@@ -1,8 +1,8 @@
 //! Continuous packet reception with LPUART DMA on the FRDM-MCXN947.
 //!
 //! `into_packet_dma_rx` receives into a ring of DMA slots, one idle-terminated
-//! packet per slot. The DMA moves to the next slot by itself at each packet
-//! boundary, so reception never pauses between reads. LPUART2 runs in
+//! packet per slot. The DMA moves to the next slot at each packet boundary
+//! from its interrupt handler, so reception continues between reads. LPUART2 runs in
 //! internal loopback, so no wiring is needed.
 
 #![no_std]
@@ -99,8 +99,8 @@ async fn main(_spawner: Spawner) {
     defmt::info!("{}/{} frames at 10 ms", good, FRAMES);
     check("11-byte frames every 10 ms", good == FRAMES);
 
-    // Back-to-back frames 1 ms apart: the DMA re-arms between packets with no
-    // software in the loop.
+    // Back-to-back frames 1 ms apart: the DMA re-arms between packets without
+    // waiting for the reader.
     const BURST: u32 = 200;
     let t0 = Instant::now();
     let (good, _) = join(

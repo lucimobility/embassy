@@ -18,18 +18,19 @@ impl Mode for Dma<'_> {}
 /// Continuous LPUART receiver that yields one idle-terminated packet per read.
 ///
 /// Created by [`LpuartRx::into_packet_dma_rx`]. The DMA fills the slots of a
-/// [`PacketRing`] in turn and moves to the next slot by itself at each packet
-/// boundary, so reception continues between reads. A packet ends after
+/// [`PacketRing`] in turn, moving to the next slot at each packet boundary
+/// from its interrupt handler, so reception continues between reads. A packet ends after
 /// [`Config::rx_idle_config`] idle characters, or when it fills its `LEN`-byte
 /// slot, in which case the rest of it continues in the next slot.
 ///
+/// The DMA stops after each slot, and its channel interrupt handler starts it
+/// on the next slot. Bytes that arrive in between wait in the LPUART receive
+/// FIFO (4 entries on MCXA, 8 on MCXN), so that interrupt must run within
+/// that many character times of the slot completing; a packet that ends on
+/// idle adds the idle time to that, but one that fills its slot does not.
 /// When every slot holds a packet (unread, or a [`Packet`] still held), the
-/// DMA pauses until the oldest is released, and incoming bytes wait in the
-/// LPUART receive FIFO. If the FIFO overflows first, `read` reports
-/// [`Error::Overrun`]. The pause takes effect in the DMA channel interrupt
-/// handler, so it relies on that interrupt running within one character time
-/// of the slot completing; a packet that ends on idle leaves at least the idle
-/// time before the next byte, but one that fills its slot does not.
+/// DMA stays stopped until the oldest is released. If the FIFO overflows in
+/// either case, `read` reports [`Error::Overrun`].
 ///
 /// Dropping the receiver stops reception.
 pub struct PacketDmaLpuartRx<'r, const N: usize, const LEN: usize> {

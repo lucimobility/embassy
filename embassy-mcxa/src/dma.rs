@@ -924,10 +924,10 @@ impl DmaChannel<'_> {
     ///
     /// Every slot is given to the DMA. Each slot's TCD reads up to `LEN`
     /// bytes, ends early on end-of-packet, stores its final destination address
-    /// in the slot's end word (ESDA), raises the channel interrupt, and loads
-    /// the next slot's TCD (ESG); the last links back to the first, and the
-    /// request stays enabled across slots. The ISR moves filled slots to the
-    /// ring's reader queue (see [`PacketRing`]).
+    /// in the slot's end word (ESDA), raises the channel interrupt, loads the
+    /// next slot's TCD (ESG) and disables the channel's requests (DREQ); the
+    /// last links back to the first. The ISR moves filled slots to the ring's
+    /// reader queue and re-enables requests (see [`PacketRing`]).
     ///
     /// # Safety
     ///
@@ -951,6 +951,9 @@ impl DmaChannel<'_> {
             csr.set_esg(true);
             csr.set_eeop(true);
             csr.set_esda(true);
+            // Stop after each slot; the ISR restarts the channel if the next
+            // slot is free.
+            csr.set_dreq(true);
             let tcd = Tcd {
                 saddr: peri_addr as u32,
                 soff: 0,
@@ -2241,16 +2244,16 @@ impl Tcd {
 ///
 /// Each slot has its own in-memory TCD. The TCDs chain into a ring by
 /// scatter-gather, and each ends early on the peripheral's end-of-packet
-/// signal, so the DMA moves to the next slot at every packet boundary without
-/// software. On completion the DMA stores the slot's final write address in
-/// the slot's end word.
+/// signal. On completion the DMA stores the slot's final write address in the
+/// slot's end word, loads the next slot's TCD and stops.
 ///
-/// The channel ISR takes completed slots in DMA order. A filled slot joins the
-/// reader queue. A slot that ended with nothing received goes back to the DMA,
-/// which is pointed back at it if it has not started on the next slot, so
-/// empty completions do not advance the ring. If the slot the DMA has just
-/// loaded is still the reader's, the ISR pauses the channel, and releasing
-/// that slot resumes it.
+/// The channel ISR takes the completed slot. A filled slot joins the reader
+/// queue. A slot that ended with nothing received is loaded again, so empty
+/// completions do not advance the ring. The ISR then restarts the channel,
+/// unless the reader still owns the next slot; releasing that slot restarts
+/// it instead. The DMA therefore never writes to a slot the reader owns, but
+/// between slots the peripheral's receive FIFO must hold whatever arrives
+/// until the ISR runs.
 ///
 /// The storage must stay in DMA-accessible RAM for as long as the receiver
 /// that uses it.
@@ -2315,81 +2318,72 @@ impl<const N: usize, const LEN: usize> PacketRing<N, LEN> {
         unsafe { (&raw mut (*ring).data).cast::<u8>().add(k * LEN) }
     }
 
-    /// Channel ISR hook: take completed slots, and pause if the DMA has
-    /// reached a slot the reader still owns.
+    /// Channel ISR hook: take completed slots, then restart the channel on
+    /// the next slot unless the reader still owns it.
     unsafe fn on_interrupt(ring: *mut ()) {
         let ring = ring.cast::<Self>();
         let book = unsafe { &mut (*ring).book };
+        let t = tcd_regs(book.dma, book.channel);
+        if book.paused || t.ch_csr().read().erq() {
+            // Paused, or restarted without a completion since.
+            return;
+        }
         loop {
             let k = book.hw;
             if !book.dma_owned[k] {
-                // Paused at a reader-owned slot.
+                // The reader still owns the next slot.
                 break;
             }
             let end = unsafe { Self::end_ptr(ring, k).read_volatile() };
             if end == 0 {
                 break;
             }
-            book.hw = (k + 1) % N;
             if end == Self::data_ptr(ring, k) as u32 {
-                // End-of-packet with nothing received (the LPUART signals one
-                // when the DMA restarts on a stale idle condition). The slot is
-                // free again; so that it does not use up a slot, point the DMA
-                // back at it if it has not started on the next one.
-                unsafe { Self::end_ptr(ring, k).write_volatile(0) };
-                let next_done = book.dma_owned[book.hw] && unsafe { Self::end_ptr(ring, book.hw).read_volatile() } != 0;
-                if !next_done && unsafe { Self::rewind(ring, book, k) } {
-                    book.hw = k;
+                // End-of-packet with nothing received: the LPUART signals one
+                // when an idle condition is still pending as the next slot
+                // starts. The channel has stopped with the next slot's TCD
+                // loaded and untouched; point it back at this slot instead, so
+                // empty completions do not use up slots.
+                unsafe {
+                    Self::end_ptr(ring, k).write_volatile(0);
+                    Self::reload(ring, book, k);
                 }
-                continue;
+                break;
             }
+            book.hw = (k + 1) % N;
             book.dma_owned[k] = false;
             book.queue[(book.head + book.queued) % N] = k;
             book.queued += 1;
         }
-        if !book.dma_owned[book.hw] && !book.paused {
-            tcd_regs(book.dma, book.channel).ch_csr().modify(|w| {
-                w.set_erq(false);
-                w.set_earq(false);
-            });
-            book.paused = true;
-        }
-    }
-
-    /// Point the channel back at slot `k`, whose successor it has just loaded,
-    /// if nothing has been written to the successor yet. Returns whether it
-    /// did.
-    ///
-    /// # Safety
-    ///
-    /// Call from the channel ISR of a running ring.
-    unsafe fn rewind(ring: *mut Self, book: &RingBook<N>, k: usize) -> bool {
-        let t = tcd_regs(book.dma, book.channel);
-        t.ch_csr().modify(|w| {
-            w.set_erq(false);
-            w.set_earq(false);
-        });
-        while t.ch_csr().read().active() {
-            core::hint::spin_loop();
-        }
-        let next = (k + 1) % N;
-        let untouched = t.tcd_daddr().read().daddr() == Self::data_ptr(ring, next) as u32
-            && t.tcd_citer_elinkno().read().citer() == LEN as u16;
-        if untouched {
-            // DONE must be clear before a TCD with ESG is loaded.
-            t.ch_csr().modify(|w| w.set_done(true));
-            unsafe {
-                let tcds = (&raw const (*ring).tcds).cast::<Tcd>();
-                DmaChannel::write_tcd(&t, &*tcds.add(k));
-            }
-        }
-        if !book.paused {
+        if book.dma_owned[book.hw] {
             t.ch_csr().modify(|w| {
                 w.set_erq(true);
                 w.set_earq(true);
             });
+        } else {
+            // DREQ clears only ERQ.
+            t.ch_csr().modify(|w| w.set_earq(false));
+            book.paused = true;
         }
-        untouched
+    }
+
+    /// Load slot `k`'s TCD into the stopped channel.
+    ///
+    /// # Safety
+    ///
+    /// Call from the channel ISR of a running ring, with the channel's
+    /// requests disabled.
+    unsafe fn reload(ring: *mut Self, book: &RingBook<N>, k: usize) {
+        let t = tcd_regs(book.dma, book.channel);
+        while t.ch_csr().read().active() {
+            core::hint::spin_loop();
+        }
+        // DONE must be clear before a TCD with ESG is loaded.
+        t.ch_csr().modify(|w| w.set_done(true));
+        unsafe {
+            let tcds = (&raw const (*ring).tcds).cast::<Tcd>();
+            DmaChannel::write_tcd(&t, &*tcds.add(k));
+        }
     }
 
     /// Take the oldest filled slot for the reader: its index and length.
