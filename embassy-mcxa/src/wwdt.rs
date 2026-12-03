@@ -25,7 +25,7 @@
 #[cfg(feature = "embedded-mcu-hal")]
 use core::convert::Infallible;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_time::Duration;
@@ -54,6 +54,11 @@ pub enum Error {
     WarningTooLarge,
     /// The window is no longer than the warning, or longer than the timeout.
     InvalidWindow,
+    /// [`TimeoutAction::Reset`] was requested for an instance that has timed
+    /// out, or been fed outside its window, in interrupt mode since the chip
+    /// last reset. The WWDT then resets the chip as soon as `MOD[WDRESET]` is
+    /// set, whatever its flags and counter read.
+    ResetAfterTimeout,
 }
 
 /// What the watchdog does on a timeout or a feed outside its window.
@@ -63,8 +68,11 @@ pub enum TimeoutAction {
     /// Reset the chip (`MOD[WDRESET]`).
     Reset,
     /// Raise the WWDT interrupt and report [`Event::Timeout`]; the chip keeps
-    /// running. The event also stops the watchdog (`MOD[WDEN]` clears and the
-    /// counter holds); [`Watchdog::start`] restarts it.
+    /// running. The event also stops the watchdog (`MOD[WDEN]` clears; the
+    /// counter holds after a feed outside the window and reloads after
+    /// reaching zero); [`Watchdog::start`] restarts it. Until the chip next
+    /// resets, the instance cannot then be set up with [`TimeoutAction::Reset`]
+    /// ([`Error::ResetAfterTimeout`]).
     Interrupt,
 }
 
@@ -159,6 +167,9 @@ pub struct Watchdog<'d> {
     /// Counter ticks per second, after the fixed divide-by-4.
     tick_hz: u32,
     action: TimeoutAction,
+    /// Whether a warning was configured. With none, `WARNINT` is 0 and
+    /// `WDINT` sets as the counter reaches 0, which is not reported.
+    warning: bool,
     _phantom: PhantomData<&'d mut ()>,
     _wg: Option<WakeGuard>,
 }
@@ -178,6 +189,9 @@ impl<'d> Watchdog<'d> {
         _irq: impl crate::interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
         config: Config,
     ) -> Result<Self, Error> {
+        if config.action == TimeoutAction::Reset && T::info().timed_out.load(Ordering::Acquire) {
+            return Err(Error::ResetAfterTimeout);
+        }
         let parts = enable_clock::<T>(&config.clock)?;
 
         let frequency = parts.freq / 4;
@@ -185,6 +199,7 @@ impl<'d> Watchdog<'d> {
             info: T::info(),
             tick_hz: frequency,
             action: config.action,
+            warning: config.warning.is_some(),
             _phantom: PhantomData,
             _wg: parts.wake_guard,
         };
@@ -242,9 +257,10 @@ impl<'d> Watchdog<'d> {
     /// Start the watchdog timer with the specified timeout period, or, in
     /// interrupt mode, restart it after a timeout.
     pub fn start(&mut self) {
-        // A timeout in interrupt mode holds the counter where it stopped. If
-        // that is above the window, open the window for the restarting feed
-        // and close it again once the counter has reloaded.
+        // After a timeout in interrupt mode the counter holds where a feed
+        // error stopped it, or at the timeout it reloaded. If that is above
+        // the window, open the window for the restarting feed and close it
+        // again once the counter has reloaded.
         let window = self.info.regs().window().read().window();
         let held = self.info.regs().tv().read().count();
         let reopen = held > window;
@@ -296,8 +312,8 @@ impl<'d> Watchdog<'d> {
         Duration::from_micros(ticks as u64 * 1_000_000 / self.tick_hz as u64)
     }
 
-    /// Wait for the next warning, or, with [`TimeoutAction::Interrupt`],
-    /// timeout. An event that arrived since the last call returns at once; a
+    /// Wait for the next warning (if [`Config::warning`] is set), or, with
+    /// [`TimeoutAction::Interrupt`], timeout. An event that arrived since the last call returns at once; a
     /// timeout is reported before a warning when both are pending.
     ///
     /// In interrupt mode a feed outside the window raises the interrupt, but
@@ -340,10 +356,11 @@ impl<'d> Watchdog<'d> {
                 true
             });
             if timed_out {
+                self.info.timed_out.store(true, Ordering::Release);
                 return Some(Event::Timeout);
             }
         }
-        take(EVENT_WARNING).then_some(Event::Warning)
+        (take(EVENT_WARNING) && self.warning).then_some(Event::Warning)
     }
 
     /// Write `MOD` through `f`, leaving the flags alone. `WDINT` clears on a
@@ -415,6 +432,8 @@ impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
         let mut events = 0;
         if v.wdtof() {
             events |= EVENT_TIMEOUT;
+            // In reset mode the chip resets instead, so this is interrupt mode.
+            info.timed_out.store(true, Ordering::Release);
         }
         if v.wdint() {
             events |= EVENT_WARNING;
@@ -479,6 +498,9 @@ pub(crate) struct Info {
     pub(crate) regs: pac::wwdt::Wwdt,
     pub(crate) events: AtomicU8,
     pub(crate) waker: WaitCell,
+    /// A timeout or feed error has occurred in interrupt mode since the chip
+    /// reset; see [`Error::ResetAfterTimeout`].
+    pub(crate) timed_out: AtomicBool,
 }
 
 impl Info {
@@ -507,6 +529,7 @@ macro_rules! impl_wwdt_instance {
                         regs: $crate::pac::[<WWDT $n>],
                         events: ::core::sync::atomic::AtomicU8::new(0),
                         waker: maitake_sync::WaitCell::new(),
+                        timed_out: ::core::sync::atomic::AtomicBool::new(false),
                     };
                     &INFO
                 }
