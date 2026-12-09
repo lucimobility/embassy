@@ -923,6 +923,58 @@ impl<'a> Rtc<'a> {
         Ok(())
     }
 
+    /// Set the alarm to `t` and enable its interrupt, without waiting for it.
+    /// The alarm stays armed when the driver is dropped, so that it can wake
+    /// the chip from a low-power mode the driver does not see, such as Deep
+    /// Power Down. [`Rtc::alarm_fired`] reports whether it went off.
+    ///
+    /// # Errors
+    ///
+    /// Will return `RtcError::InvalidDateTime` if the datetime is not a valid range.
+    pub fn arm_alarm(&mut self, t: DateTime) -> Result<(), RtcError> {
+        Self::is_valid_datetime(t)?;
+        self.program_alarm(t);
+        Ok(())
+    }
+
+    /// Whether the alarm has gone off since it was armed (`ISR[ALM_IS]`).
+    pub fn alarm_fired(&self) -> bool {
+        let isr = self.info.regs().isr().read();
+        isr.0 != DESYNCED && isr.alm_is()
+    }
+
+    /// Program the alarm to `t`, clear its status and enable its interrupt.
+    fn program_alarm(&mut self, t: DateTime) {
+        let year = (t.year - Self::BASE_YEAR) as u8;
+        let month = t.month.into();
+
+        critical_section::with(|_| {
+            self.disable_write_protect();
+            self.info.regs().ier().modify(|w| w.set_alm_ie(false));
+
+            self.info.regs().alm_yearmon().write(|w| {
+                w.set_alm_year(year);
+                w.set_alm_mon(month);
+            });
+
+            self.info.regs().alm_days().write(|w| {
+                w.set_alm_day(t.day);
+            });
+
+            self.info.regs().alm_hourmin().write(|w| {
+                w.set_alm_hour(t.hour);
+                w.set_alm_min(t.minute);
+            });
+
+            self.info.regs().alm_seconds().write(|w| w.set_alm_sec(t.second));
+            // ALM_IS latches on a match even with ALM_IE clear, including daily
+            // re-matches. Clear stale status after programming, before enabling.
+            self.info.regs().isr().write(|w| w.set_alm_is(true));
+            self.info.regs().ier().modify(|w| w.set_alm_ie(true));
+            self.enable_write_protect();
+        });
+    }
+
     /// Set alarm to `t` and wait for the RTC alarm interrupt to trigger.
     ///
     /// The RTC is exclusively borrowed until this future completes or is dropped,
@@ -946,38 +998,7 @@ impl<'a> Rtc<'a> {
             });
         });
 
-        let year = (t.year - Self::BASE_YEAR) as u8;
-        let month = t.month.into();
-        let day = t.day;
-        let hour = t.hour;
-        let minute = t.minute;
-        let second = t.second;
-
-        critical_section::with(|_| {
-            self.disable_write_protect();
-            self.info.regs().ier().modify(|w| w.set_alm_ie(false));
-
-            self.info.regs().alm_yearmon().write(|w| {
-                w.set_alm_year(year);
-                w.set_alm_mon(month);
-            });
-
-            self.info.regs().alm_days().write(|w| {
-                w.set_alm_day(day);
-            });
-
-            self.info.regs().alm_hourmin().write(|w| {
-                w.set_alm_hour(hour);
-                w.set_alm_min(minute);
-            });
-
-            self.info.regs().alm_seconds().write(|w| w.set_alm_sec(second));
-            // ALM_IS latches on a match even with ALM_IE clear, including daily
-            // re-matches. Clear stale status after programming, before enabling.
-            self.info.regs().isr().write(|w| w.set_alm_is(true));
-            self.info.regs().ier().modify(|w| w.set_alm_ie(true));
-            self.enable_write_protect();
-        });
+        self.program_alarm(t);
 
         info.wait_cell()
             .wait_for(|| {

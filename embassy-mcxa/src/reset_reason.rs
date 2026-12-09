@@ -1,42 +1,62 @@
 //! Reset reason
 //!
-//! MCXA and MCXN families keep the most recent reset reason in the SRS
-//! register of the CMC block. This lets users understand why the MCU
-//! has reset and take appropriate corrective actions if required.
+//! MCXA and MCXN families keep reset reasons in two registers of the Core
+//! Mode Controller (CMC):
 //!
-//! The reset reason bits are cached for the during of this boot,
-//! allowing the user to query the reset reason as many times as
-//! necessary.
+//! - `SRS` holds the reason for the most recent reset only;
+//! - `SSRS` is sticky: each reset adds its reason, until software clears
+//!   them. A power-on reset clears it.
+//!
+//! When the boot ROM resets the chip again after another reset, `SRS` shows
+//! only the ROM's software reset. On MCXN with `FLASH_REMAP_SIZE` set in the
+//! CMPA, for example, a watchdog reset reads back from `SRS` as a software
+//! and warm reset; `SSRS` still holds the watchdog's reason.
+//!
+//! The first call to [`reset_reason`] or [`sticky_reset_reason`] in a boot
+//! reads both registers and clears `SSRS` whole, so that the next boot's
+//! [`sticky_reset_reason`] holds only the resets since this one. Both
+//! readings are cached for the rest of the boot.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::cell::Cell;
 
-static RESET_REASON: AtomicU32 = AtomicU32::new(0);
+use critical_section::Mutex;
 
-/// Reads the most recent reset reason from the Core Mode Controller
-/// (CMC).
-pub fn reset_reason() -> ResetReasonRaw {
+/// `SRS`, `SSRS` as read at the first call this boot.
+static REASONS: Mutex<Cell<Option<(u32, u32)>>> = Mutex::new(Cell::new(None));
+
+fn reasons() -> (u32, u32) {
     #[cfg(not(feature = "_mcxn"))]
     let regs = crate::pac::CMC;
     #[cfg(feature = "_mcxn")]
     let regs = crate::pac::CMC0;
 
-    let reason = critical_section::with(|_| {
-        let mut r = RESET_REASON.load(Ordering::Relaxed);
-
-        if r == 0 {
-            // Read status
-            r = regs.srs().read().0;
-
-            // Clear status
-            regs.ssrs().modify(|w| w.0 = r);
-
-            RESET_REASON.store(r, Ordering::Relaxed);
+    critical_section::with(|cs| {
+        let cell = REASONS.borrow(cs);
+        if let Some(r) = cell.get() {
+            return r;
         }
+        let srs = regs.srs().read().0;
+        let ssrs = regs.ssrs().read().0;
+        // Write 1 to clear.
+        regs.ssrs().write(|w| w.0 = ssrs);
+        cell.set(Some((srs, ssrs)));
+        (srs, ssrs)
+    })
+}
 
-        r
-    });
+/// The reason for the most recent reset (`CMC SRS`).
+pub fn reset_reason() -> ResetReasonRaw {
+    ResetReasonRaw(reasons().0)
+}
 
-    ResetReasonRaw(reason)
+/// Every reset since the sticky record was last cleared (`CMC SSRS`): by a
+/// power-on reset, or by the first call to this function or
+/// [`reset_reason`] in an earlier boot. With one of them called early in
+/// every boot, this holds the resets since the previous boot, including
+/// any that a later reset, such as one by the boot ROM, hides from
+/// [`reset_reason`].
+pub fn sticky_reset_reason() -> ResetReasonRaw {
+    ResetReasonRaw(reasons().1)
 }
 
 /// Raw reset reason bits. Can be queried or all reasons can be iterated over
@@ -60,6 +80,11 @@ impl IntoIterator for ResetReasonRaw {
 }
 
 impl ResetReasonRaw {
+    /// The register value.
+    pub const fn raw(&self) -> u32 {
+        self.0
+    }
+
     const MAP: &[(u32, ResetReason)] = &[
         (1 << 0, ResetReason::WakeUp),
         (1 << 1, ResetReason::Por),

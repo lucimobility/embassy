@@ -66,8 +66,8 @@ async fn main(_spawner: Spawner) {
         ..Default::default()
     };
     let mut adc = Adc::new_async(p.ADC0, Irqs, &commands, &[Trigger::default()], adc_config).unwrap();
-    adc.do_offset_calibration();
-    adc.do_auto_calibration();
+    adc.do_offset_calibration().unwrap();
+    adc.do_auto_calibration().unwrap();
 
     let before = vrefo_mv(&mut adc).await;
     defmt::info!("VREFO before VREF is enabled: {} mV", before);

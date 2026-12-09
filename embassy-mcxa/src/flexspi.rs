@@ -10,7 +10,9 @@
 //! Current scope:
 //! - MCXA5xx only
 //! - `FLEXSPI0` only
-//! - NOR flash style IP-command workflows, as used by the MCXA577 examples
+//! - NOR flash style IP-command workflows, as used by the MCXA577 examples,
+//!   and any other command through [`NorFlash::blocking_command`] and
+//!   [`NorFlash::command_async`]
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
@@ -44,11 +46,18 @@ const MAX_PAGE_WORDS: usize = MAX_PAGE_SIZE / 4;
 const LUT_KEY_VALUE: u32 = 0x5AF0_5AF0;
 const LUT_WORD_COUNT: usize = 64;
 const DMA_FIFO_WINDOW_BYTES: usize = 8;
-/// FlexSPI IP write granularity. The IP write path corrupts the byte before a
-/// non-aligned start address, so page programs must be aligned to this many
-/// bytes; it is the same granularity the DMA FIFO window requires.
+/// Page program alignment. With `FLSHCR4[WMOPT1]` clear, FlexSPI treats DQS
+/// as a write mask and aligns each write: it rewrites the bytes before a
+/// non-aligned start and pads a short write to a whole word. MCXN sets
+/// `WMOPT1`, so writes go out exactly as given.
+#[cfg(not(feature = "_mcxn"))]
 const WRITE_GRANULARITY: usize = DMA_FIFO_WINDOW_BYTES;
+#[cfg(feature = "_mcxn")]
+const WRITE_GRANULARITY: usize = 1;
 const TEMP_SEQUENCE_INDEX: u8 = 15;
+const LUT_SEQUENCE_COUNT: usize = 16;
+/// Largest write data phase of a generic command.
+const COMMAND_WRITE_MAX: usize = MAX_PAGE_SIZE;
 const IP_FIFO_DEPTH_WORDS: usize = 32;
 const IP_FIFO_CAPACITY_BYTES: usize = IP_FIFO_DEPTH_WORDS * 4;
 const DMA_TRANSFER_OPTIONS: TransferOptions = TransferOptions::COMPLETE_INTERRUPT;
@@ -404,8 +413,8 @@ pub trait Pin<T: Instance, P: Port>: GpioPin + sealed::Sealed<P> + PeripheralTyp
     /// The pad's FlexSPI function (ALT9 on MCXA, ALT8 on MCXN).
     const MUX: crate::gpio::Mux;
 
-    fn mux(&self) {
-        self.set_pull(Pull::Disabled);
+    fn mux(&self, pull: Pull) {
+        self.set_pull(pull);
         #[cfg(not(feature = "_mcxn"))]
         {
             self.set_slew_rate(SlewRate::Fast.into());
@@ -530,6 +539,43 @@ impl DeviceCommand {
     }
 }
 
+/// Pull resistors on the FlexSPI pads.
+///
+/// In single-line transfers FlexSPI leaves data lines 2 and 3 undriven; on a
+/// quad flash they are usually `~WP` and `~HOLD`, so a board without external
+/// pull-ups on them needs [`Pull::Up`] here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadPulls {
+    pub ss: Pull,
+    pub sclk: Pull,
+    pub dqs: Pull,
+    /// Data lines 0 to 3.
+    pub data: [Pull; 4],
+}
+
+impl PadPulls {
+    /// No pull resistors.
+    pub const NONE: Self = Self {
+        ss: Pull::Disabled,
+        sclk: Pull::Disabled,
+        dqs: Pull::Disabled,
+        data: [Pull::Disabled; 4],
+    };
+
+    /// Pull-ups on data lines 2 and 3 (`~WP` and `~HOLD` of a quad flash in
+    /// single-line mode).
+    pub const WP_HOLD_UP: Self = Self {
+        data: [Pull::Disabled, Pull::Disabled, Pull::Up, Pull::Up],
+        ..Self::NONE
+    };
+}
+
+impl Default for PadPulls {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct FlashConfig {
     pub flash_size_kbytes: u32,
@@ -545,6 +591,21 @@ pub struct FlashConfig {
     pub page_program_seq: u8,
     pub reset_sequence: Option<lookup::Sequence>,
     pub device_mode_command: Option<DeviceCommand>,
+    /// Pull resistors on the pads, set before the controller starts.
+    pub pad_pulls: PadPulls,
+}
+
+/// The data phase of a command run with [`NorFlash::blocking_command`] or
+/// [`NorFlash::command_async`].
+pub enum CommandData<'a> {
+    /// No data: the sequence has no `READ` or `WRITE` instruction.
+    None,
+    /// Data for the sequence's `READ` instruction, 1 to 128 bytes (the IP
+    /// RX FIFO).
+    Read(&'a mut [u8]),
+    /// Data for the sequence's `WRITE` instruction, 1 to 256 bytes. On MCXN
+    /// exactly these bytes are sent, as a status register write needs.
+    Write(&'a [u8]),
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -616,14 +677,15 @@ pub enum IoError {
     InterruptWait,
     InvalidDmaParameters,
     InvalidTransferLength,
-    /// A `page_program` address or length is not 8-byte aligned, or the write
-    /// would cross a page boundary. The FlexSPI IP write path corrupts the byte
-    /// before a non-8-aligned start address, so writes must be 8-byte aligned
-    /// (the same granularity the DMA path requires); and a program that crosses
-    /// a page wraps the column address within that page.
+    /// A `page_program` would cross a page boundary, which wraps the column
+    /// address within that page. On MCXA, also a `page_program` address or
+    /// length that is not 8-byte aligned: with the controller's write mask
+    /// option it uses there, a non-aligned start corrupts the byte before it.
     Misaligned,
     /// The requested access extends past the configured flash size.
     OutOfBounds,
+    /// A LUT sequence index above 15.
+    InvalidSequence,
 }
 
 impl From<crate::dma::InvalidParameters> for IoError {
@@ -653,6 +715,23 @@ impl Mode for Blocking {
 }
 impl Mode for Async {
     const INTERRUPTS_ENABLED: bool = true;
+}
+
+/// Validate a generic command's sequence index and data length.
+fn check_command(seq: u8, data: &CommandData<'_>) -> Result<(), IoError> {
+    if seq as usize >= LUT_SEQUENCE_COUNT {
+        return Err(IoError::InvalidSequence);
+    }
+    let valid = match data {
+        CommandData::None => true,
+        CommandData::Read(buffer) => (1..=IP_FIFO_CAPACITY_BYTES).contains(&buffer.len()),
+        CommandData::Write(bytes) => (1..=COMMAND_WRITE_MAX).contains(&bytes.len()),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(IoError::InvalidTransferLength)
+    }
 }
 
 struct InnerFlexSpi<'d, M: Mode> {
@@ -832,6 +911,11 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
                 r.set_clrinstrptr(false);
             });
         self.info.regs.flshcr4().write(|r: &mut Flshcr4| {
+            // Not a write mask: the bytes of each write are sent exactly,
+            // without DQS masking, which NOR flash does not support.
+            #[cfg(feature = "_mcxn")]
+            r.set_wmopt1(true);
+            #[cfg(not(feature = "_mcxn"))]
             r.set_wmopt1(false);
             #[cfg(not(feature = "_mcxn"))]
             r.set_wmopt2b(false);
@@ -947,6 +1031,37 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
         Ok(())
     }
 
+    /// Run LUT sequence `seq` with `address` and `data`.
+    pub fn command(&mut self, seq: u8, address: u32, data: CommandData<'_>) -> Result<(), IoError> {
+        check_command(seq, &data)?;
+        match data {
+            CommandData::None => self.issue_ip_command(address, seq as usize, 0, None),
+            CommandData::Read(buffer) => self.issue_ip_read_command(address, seq as usize, buffer),
+            CommandData::Write(bytes) => self.issue_ip_write_command(address, seq as usize, bytes),
+        }
+    }
+
+    /// Replace LUT sequence `index`, for IP commands and memory-mapped reads
+    /// alike.
+    pub fn set_sequence(&mut self, index: u8, sequence: lookup::Sequence) -> Result<(), IoError> {
+        if index as usize >= LUT_SEQUENCE_COUNT {
+            return Err(IoError::InvalidSequence);
+        }
+        self.flash.lookup_table = self.flash.lookup_table.custom_command(index, sequence);
+        self.blocking_wait_bus_idle();
+        self.set_lut_lock(false);
+        for (word_index, word) in sequence.into_words().iter().enumerate() {
+            self.info
+                .regs
+                .lut(4 * index as usize + word_index)
+                .write_value(Lut(*word));
+        }
+        self.set_lut_lock(true);
+        // Prefetched memory-mapped data was read with the old sequence.
+        self.info.regs.ahbcr().modify(|r| r.set_clrahbrxbuf(true));
+        Ok(())
+    }
+
     /// Total addressable flash size in bytes.
     fn flash_size_bytes(&self) -> u64 {
         self.flash.flash_size_kbytes as u64 * 1024
@@ -961,9 +1076,8 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
     }
 
     /// Validate a page-program request: non-empty and no larger than a page,
-    /// 8-byte aligned (the FlexSPI IP-write granularity; a non-aligned start
-    /// corrupts the preceding byte), not crossing a page boundary, and within
-    /// the device.
+    /// aligned to [`WRITE_GRANULARITY`], not crossing a page boundary, and
+    /// within the device.
     fn check_program(&self, address: u32, len: usize) -> Result<(), IoError> {
         if len == 0 || len > self.flash.page_size {
             return Err(IoError::InvalidTransferLength);
@@ -1264,6 +1378,16 @@ impl<'d> InnerFlexSpi<'d, Async> {
 
         self.wait_bus_busy_async().await?;
         Ok(())
+    }
+
+    pub async fn command_async(&mut self, seq: u8, address: u32, data: CommandData<'_>) -> Result<(), IoError> {
+        let _busy = crate::clocks::busy_guard();
+        check_command(seq, &data)?;
+        match data {
+            CommandData::None => self.issue_ip_command_async(address, seq as usize, 0, None).await,
+            CommandData::Read(buffer) => self.issue_ip_read_command_async(address, seq as usize, buffer).await,
+            CommandData::Write(bytes) => self.issue_ip_write_command_async(address, seq as usize, bytes).await,
+        }
     }
 
     async fn write_enable_async(&mut self) -> Result<(), IoError> {
@@ -1616,13 +1740,14 @@ impl<'d> Flexspi<'d, Blocking> {
         clock: ClockConfig,
         flash: FlashConfig,
     ) -> Result<Self, SetupError> {
-        ss.mux();
-        sclk.mux();
-        dqs.mux();
-        data0.mux();
-        data1.mux();
-        data2.mux();
-        data3.mux();
+        let pulls = flash.pad_pulls;
+        ss.mux(pulls.ss);
+        sclk.mux(pulls.sclk);
+        dqs.mux(pulls.dqs);
+        data0.mux(pulls.data[0]);
+        data1.mux(pulls.data[1]);
+        data2.mux(pulls.data[2]);
+        data3.mux(pulls.data[3]);
 
         Ok(Self {
             inner: InnerFlexSpi::new_inner(peri, None, clock, ss.chip_index(), flash)?,
@@ -1644,13 +1769,14 @@ impl<'d> Flexspi<'d, Async> {
         clock: ClockConfig,
         flash: FlashConfig,
     ) -> Result<Self, SetupError> {
-        ss.mux();
-        sclk.mux();
-        dqs.mux();
-        data0.mux();
-        data1.mux();
-        data2.mux();
-        data3.mux();
+        let pulls = flash.pad_pulls;
+        ss.mux(pulls.ss);
+        sclk.mux(pulls.sclk);
+        dqs.mux(pulls.dqs);
+        data0.mux(pulls.data[0]);
+        data1.mux(pulls.data[1]);
+        data2.mux(pulls.data[2]);
+        data3.mux(pulls.data[3]);
 
         Ok(Self {
             inner: InnerFlexSpi::new_inner(peri, None, clock, ss.chip_index(), flash)?,
@@ -1672,13 +1798,14 @@ impl<'d> Flexspi<'d, Async> {
         clock: ClockConfig,
         flash: FlashConfig,
     ) -> Result<Self, SetupError> {
-        ss.mux();
-        sclk.mux();
-        dqs.mux();
-        data0.mux();
-        data1.mux();
-        data2.mux();
-        data3.mux();
+        let pulls = flash.pad_pulls;
+        ss.mux(pulls.ss);
+        sclk.mux(pulls.sclk);
+        dqs.mux(pulls.dqs);
+        data0.mux(pulls.data[0]);
+        data1.mux(pulls.data[1]);
+        data2.mux(pulls.data[2]);
+        data3.mux(pulls.data[3]);
 
         Ok(Self {
             inner: InnerFlexSpi::new_inner(
@@ -1723,6 +1850,49 @@ impl<'d, M: Mode> NorFlash<'d, M> {
     pub fn blocking_page_program(&mut self, address: u32, data: &[u8]) -> Result<(), IoError> {
         self.flexspi.inner.page_program(address, data)
     }
+
+    /// Run any command: LUT sequence `seq` of the configured lookup table,
+    /// or one installed with [`set_sequence`](Self::set_sequence), with
+    /// `address` for its `RADDR` or `CADDR` instruction and `data` for its
+    /// `READ` or `WRITE` instruction.
+    ///
+    /// The command runs on its own: a command that programs, erases or
+    /// writes a register needs [`blocking_write_enable`](Self::blocking_write_enable)
+    /// first and [`blocking_wait_ready`](Self::blocking_wait_ready) after.
+    /// The address is not checked against the flash size; the controller
+    /// rejects one beyond `flash_size_kbytes` with
+    /// [`CommandErrorCode::AddressOutOfRange`].
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::InvalidSequence`] for `seq` above 15,
+    /// [`IoError::InvalidTransferLength`] for data outside the lengths
+    /// [`CommandData`] allows, and [`IoError::Command`] when the controller
+    /// reports an error.
+    pub fn blocking_command(&mut self, seq: u8, address: u32, data: CommandData<'_>) -> Result<(), IoError> {
+        self.flexspi.inner.command(seq, address, data)
+    }
+
+    /// Run the configured write enable sequence.
+    pub fn blocking_write_enable(&mut self) -> Result<(), IoError> {
+        self.flexspi.inner.write_enable()
+    }
+
+    /// Poll the configured status sequence until the busy bit clears.
+    pub fn blocking_wait_ready(&mut self) -> Result<(), IoError> {
+        self.flexspi.inner.wait_bus_busy()
+    }
+
+    /// Replace LUT sequence `index` (0 to 15). This changes the sequence
+    /// that the driver's own operations run at that index: replacing the
+    /// `read_seq` sequence, for example, switches [`blocking_read`](Self::blocking_read),
+    /// [`read_async`](NorFlash::read_async) and memory-mapped reads to the
+    /// new read command, and replacing the read, program and erase
+    /// sequences with ones whose `RADDR` takes 32 bits moves them to 4-byte
+    /// addresses.
+    pub fn set_sequence(&mut self, index: u8, sequence: lookup::Sequence) -> Result<(), IoError> {
+        self.flexspi.inner.set_sequence(index, sequence)
+    }
 }
 
 impl<'d> NorFlash<'d, Async> {
@@ -1740,5 +1910,22 @@ impl<'d> NorFlash<'d, Async> {
 
     pub async fn page_program_async(&mut self, address: u32, data: &[u8]) -> Result<(), IoError> {
         self.flexspi.inner.page_program_async(address, data).await
+    }
+
+    /// Run any command; see [`blocking_command`](Self::blocking_command).
+    pub async fn command_async(&mut self, seq: u8, address: u32, data: CommandData<'_>) -> Result<(), IoError> {
+        self.flexspi.inner.command_async(seq, address, data).await
+    }
+
+    /// Run the configured write enable sequence.
+    pub async fn write_enable_async(&mut self) -> Result<(), IoError> {
+        let _busy = crate::clocks::busy_guard();
+        self.flexspi.inner.write_enable_async().await
+    }
+
+    /// Poll the configured status sequence until the busy bit clears.
+    pub async fn wait_ready_async(&mut self) -> Result<(), IoError> {
+        let _busy = crate::clocks::busy_guard();
+        self.flexspi.inner.wait_bus_busy_async().await
     }
 }

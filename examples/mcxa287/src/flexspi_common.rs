@@ -4,7 +4,7 @@
 
 use embassy_mcxa::flexspi::lookup::opcodes::sdr::{CMD, DUMMY, MODE8, RADDR, READ, WRITE};
 use embassy_mcxa::flexspi::lookup::{Command, Instr, LookupTable, Pads, SequenceBuilder};
-use embassy_mcxa::flexspi::{DeviceCommand, FlashConfig};
+use embassy_mcxa::flexspi::{DeviceCommand, FlashConfig, PadPulls};
 
 pub const FLASH_PAGE_SIZE: usize = 256;
 pub const FLASH_SECTOR_SIZE: usize = 4096;
@@ -132,4 +132,5 @@ pub const FLASH_CONFIG: FlashConfig = FlashConfig {
             .build(),
     ),
     device_mode_command: Some(DeviceCommand::new(ENTER_OPI_SEQ, [0xE7, 0, 0, 0], 1, true)),
+    pad_pulls: PadPulls::NONE,
 };

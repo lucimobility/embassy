@@ -83,8 +83,8 @@ fn convert<T: adc::Instance>(adc: Peri<'_, T>, command: Command<'_, T>) -> f32 {
     };
     let commands = [command];
     let mut adc = Adc::new_blocking(adc, &commands, &[Trigger::default()], config).unwrap();
-    adc.do_offset_calibration();
-    adc.do_auto_calibration();
+    adc.do_offset_calibration().unwrap();
+    adc.do_auto_calibration().unwrap();
     adc.do_software_trigger(0b0001).unwrap();
     let c = loop {
         if let Ok(c) = adc.try_get_conversion() {

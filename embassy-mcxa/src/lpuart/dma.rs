@@ -500,14 +500,24 @@ impl<'a> LpuartRx<'a, Dma<'a>> {
     ///
     /// Returns [`Error::InvalidArgument`] for an empty buffer or one longer
     /// than the DMA transfer limit.
+    ///
+    /// Returns [`Error::Overrun`], [`Error::Parity`], [`Error::Framing`] or
+    /// [`Error::Noise`] in place of the packet when a character received for
+    /// it, including any waiting in the FIFO before the call, had that error.
+    /// The packet's bytes are consumed. A character left for the next read,
+    /// because the buffer filled or because it arrived as the transfer
+    /// ended, may have its error reported with this read instead.
     pub async fn read_until_idle(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         if buf.is_empty() || buf.len() > DMA_MAX_TRANSFER_SIZE {
             return Err(Error::InvalidArgument);
         }
 
-        loop {
-            check_and_clear_rx_errors(self.info)?;
+        // Errors on characters already in the FIFO belong to the packet this
+        // read returns. The flags are cleared before arming because the
+        // receiver stores nothing more while `STAT[OR]` is set.
+        let mut error = check_and_clear_rx_errors(self.info).err();
 
+        loop {
             let start = buf.as_ptr() as u32;
             let peri_addr = self.info.regs().data().as_ptr() as *const u8;
             let rx_dma = &mut self.mode.dma;
@@ -543,11 +553,15 @@ impl<'a> LpuartRx<'a, Dma<'a>> {
 
             let received = guard.dma.daddr().wrapping_sub(start) as usize;
             guard.complete();
+            error = error.or(check_and_clear_rx_errors(self.info).err());
 
             // An idle condition with an empty FIFO ends the transfer with
             // nothing received; wait for the next packet instead.
             if received > 0 {
-                return Ok(received);
+                return match error {
+                    Some(e) => Err(e),
+                    None => Ok(received),
+                };
             }
         }
     }

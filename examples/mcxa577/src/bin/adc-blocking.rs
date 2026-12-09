@@ -51,8 +51,8 @@ async fn main(_spawner: Spawner) {
     )
     .unwrap();
 
-    adc.do_offset_calibration();
-    adc.do_auto_calibration();
+    adc.do_offset_calibration().unwrap();
+    adc.do_auto_calibration().unwrap();
 
     defmt::info!("=== ADC configuration done... ===");
     let mut tick = Ticker::every(Duration::from_millis(1000));

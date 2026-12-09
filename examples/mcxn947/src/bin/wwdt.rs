@@ -10,9 +10,12 @@
 //!   for a second and then starved. The warning arrives first and is recorded
 //!   in RAM that the reset leaves alone; WWDT0 then resets the chip.
 //!
-//! The next boot finds `CMC SSRS[WWDT0]` set and the warning's record, and
-//! reports the result. (Under probe-rs, `SRS` shows the debugger's own reset
-//! as it re-attaches, so the sticky `SSRS` is the record.)
+//! The next boot, finding the warning's record, resets the chip again by
+//! software before it reads the reset reason, as the boot ROM does after a
+//! watchdog reset when the CMPA sets up dual-image boot. The boot after that
+//! checks that `sticky_reset_reason` reports both resets and reports the
+//! result. (Under probe-rs, `reset_reason` shows the debugger's own reset as
+//! it re-attaches, so the sticky record is the one to check.)
 
 #![no_std]
 #![no_main]
@@ -23,6 +26,7 @@ use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_mcxa as hal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
+use hal::reset_reason::{reset_reason, sticky_reset_reason};
 use hal::wwdt::{Config, Event, InterruptHandler, TimeoutAction, Watchdog};
 use hal::{bind_interrupts, peripherals};
 use panic_probe as _;
@@ -32,14 +36,16 @@ bind_interrupts!(struct Irqs {
     WWDT1 => InterruptHandler<peripherals::WWDT1>;
 });
 
-/// Kept across the watchdog reset: a marker, the boot-1 pass and fail
-/// counts, and the time from the last feed to the warning in microseconds.
+/// Kept across the resets: a marker, the boot-1 pass and fail counts, the
+/// time from the last feed to the warning in microseconds, and a marker for
+/// the software reset.
 #[unsafe(link_section = ".uninit.WWDT_RECORD")]
-static mut RECORD: MaybeUninit<[u32; 4]> = MaybeUninit::uninit();
+static mut RECORD: MaybeUninit<[u32; 5]> = MaybeUninit::uninit();
 const MAGIC: u32 = 0x5744_5430;
+const SW_MAGIC: u32 = 0x5357_5253;
 
-fn record() -> &'static mut [u32; 4] {
-    // SAFETY: only `main` touches RECORD; any bit pattern is a valid [u32; 4].
+fn record() -> &'static mut [u32; 5] {
+    // SAFETY: only `main` touches RECORD; any bit pattern is a valid [u32; 5].
     unsafe { (*core::ptr::addr_of_mut!(RECORD)).assume_init_mut() }
 }
 
@@ -64,15 +70,20 @@ async fn feed_in_window(watchdog: &Watchdog<'_>, window: Duration) -> Instant {
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
-    let p = hal::init(hal::config::Config::default());
-    let cmc = hal::pac::CMC0;
-    let ssrs = cmc.ssrs().read().0;
-    cmc.ssrs().write(|w| w.0 = ssrs);
-    defmt::info!("SRS {:08x} SSRS {:08x}", cmc.srs().read().0, ssrs);
-    const WWDT0: u32 = 1 << 13;
     let rec = record();
+    if rec[0] == MAGIC && rec[4] != SW_MAGIC {
+        rec[4] = SW_MAGIC;
+        cortex_m::peripheral::SCB::sys_reset();
+    }
 
-    if ssrs & WWDT0 != 0 {
+    let p = hal::init(hal::config::Config::default());
+    let srs = reset_reason();
+    let sticky = sticky_reset_reason();
+    defmt::info!("reset reason {}, sticky {}", srs, sticky);
+    let after_sw = rec[4] == SW_MAGIC;
+    rec[4] = 0;
+
+    if sticky.is_watchdog0() {
         let (mut pass, mut fail) = (0, 0);
         let recorded = rec[0] == MAGIC;
         if recorded {
@@ -80,6 +91,19 @@ async fn main(_spawner: Spawner) {
             fail += rec[2];
         }
         check(true, "WWDT0 reset the chip after feeding stopped", &mut pass, &mut fail);
+        check(
+            after_sw && sticky.is_software(),
+            "the sticky reason keeps WWDT0 across the software reset that followed",
+            &mut pass,
+            &mut fail,
+        );
+        // The first call cleared CMC SSRS and cached what it read.
+        check(
+            hal::pac::CMC0.ssrs().read().0 & ((1 << 13) | (1 << 14)) == 0 && sticky_reset_reason().is_watchdog0(),
+            "the sticky record is cleared for the next boot",
+            &mut pass,
+            &mut fail,
+        );
         let before = Duration::from_micros(rec[3] as u64);
         defmt::info!("warning {} us after the last feed (timeout 500 ms)", before.as_micros());
         check(

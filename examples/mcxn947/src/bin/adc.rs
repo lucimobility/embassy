@@ -88,8 +88,8 @@ async fn main(_spawner: Spawner) {
     let mut adc = r.unwrap();
 
     let start = Instant::now();
-    adc.do_offset_calibration();
-    adc.do_auto_calibration();
+    adc.do_offset_calibration().unwrap();
+    adc.do_auto_calibration().unwrap();
     defmt::info!("calibration: {} us", start.elapsed().as_micros());
     check(true, "offset and gain calibration complete", &mut pass, &mut fail);
 

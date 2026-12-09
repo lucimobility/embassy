@@ -1411,9 +1411,20 @@ pub mod periph_helpers {
         reference: FreqmeClockSel,
         target: FreqmeClockSel,
         scale: crate::freqme::ReferenceScale,
+        reference_hz: Option<u32>,
+        target_hz: Option<u32>,
     ) -> Result<u32, ClockError> {
-        let reference_hz = reference.frequency()?;
-        let target_hz = target.frequency()?;
+        let reference_hz = match reference_hz {
+            Some(hz) => hz,
+            None => reference.frequency()?,
+        };
+        let target_hz = match target_hz {
+            Some(hz) => hz,
+            None => target.frequency()?,
+        };
+        if reference_hz == 0 {
+            return Err(ClockError::InvalidConfig);
+        }
         if !crate::freqme::window_fits(reference_hz, target_hz, scale) {
             return Err(ClockError::InvalidConfig);
         }

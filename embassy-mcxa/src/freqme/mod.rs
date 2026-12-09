@@ -141,6 +141,20 @@ pub struct Config {
     /// additional margin for oscillator tolerance; this is not an overflow
     /// detector for the actual hardware counter.
     pub reference_scale: ReferenceScale,
+    /// The reference's frequency, for a reference running without the HAL's
+    /// clock configuration (started through its registers, for example).
+    /// `None` takes it from the HAL, which fails with
+    /// [`ClockError::SourceDisabled`] for a source it did not start. The
+    /// driver does not check that the source runs; a stopped reference
+    /// leaves a measurement waiting.
+    #[cfg(feature = "_mcxn")]
+    pub reference_hz: Option<u32>,
+    /// The target's expected frequency, for a target running without the
+    /// HAL's clock configuration. It is used only to check that the window
+    /// cannot overflow the counter, so a generous upper bound will do.
+    /// `None` takes it from the HAL, as for the reference.
+    #[cfg(feature = "_mcxn")]
+    pub target_hz: Option<u32>,
 }
 
 impl Default for Config {
@@ -151,6 +165,10 @@ impl Default for Config {
             reference: ClockSource::Fro12m,
             target: FreqmeTargetClockSel::Fro12m,
             reference_scale: ReferenceScale::default(),
+            #[cfg(feature = "_mcxn")]
+            reference_hz: None,
+            #[cfg(feature = "_mcxn")]
+            target_hz: None,
         }
     }
 }
@@ -209,9 +227,14 @@ impl<'d, M: Mode> Freqme<'d, M> {
         let reference_hz = critical_section::with(|_| {
             // SAFETY: the peripheral token proves exclusive ownership.
             unsafe { T::initialize() }.map_err(Error::ClockSetup)?;
-            let hz =
-                crate::clocks::periph_helpers::route_freqme(config.reference, config.target, config.reference_scale)
-                    .map_err(Error::ClockSetup)?;
+            let hz = crate::clocks::periph_helpers::route_freqme(
+                config.reference,
+                config.target,
+                config.reference_scale,
+                config.reference_hz,
+                config.target_hz,
+            )
+            .map_err(Error::ClockSetup)?;
             info.stop();
             Ok(hz)
         })?;
@@ -463,9 +486,14 @@ impl<'d, M: Mode> embassy_embedded_hal::SetConfig for Freqme<'d, M> {
     #[cfg(feature = "_mcxn")]
     fn set_config(&mut self, config: &Self::Config) -> Result<(), Self::ConfigError> {
         self.stop();
-        self.reference_hz =
-            crate::clocks::periph_helpers::route_freqme(config.reference, config.target, config.reference_scale)
-                .map_err(Error::ClockSetup)?;
+        self.reference_hz = crate::clocks::periph_helpers::route_freqme(
+            config.reference,
+            config.target,
+            config.reference_scale,
+            config.reference_hz,
+            config.target_hz,
+        )
+        .map_err(Error::ClockSetup)?;
         self.scale = config.reference_scale;
         Ok(())
     }

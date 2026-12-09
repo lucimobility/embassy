@@ -3,7 +3,9 @@
 //! `read_until_idle` returns one packet per call: the DMA transfer ends early
 //! when the line has been idle for `rx_idle_config` characters. LPUART2 runs
 //! in internal loopback, so no wiring is needed; the transmitter sends 11-byte
-//! frames every 10 ms and the receiver checks each one.
+//! frames every 10 ms and the receiver checks each one. A break character
+//! (`CTRL[SBK]`), which the receiver takes with a framing error, checks that
+//! a packet's receive errors are returned with that packet.
 
 #![no_std]
 #![no_main]
@@ -13,7 +15,7 @@ use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_mcxa as hal;
 use embassy_time::{Duration, Instant, Timer};
-use hal::lpuart::{Config, Dma, Lpuart, LpuartRx, LpuartTx};
+use hal::lpuart::{Config, Dma, Error, Lpuart, LpuartRx, LpuartTx};
 use hal::pac::lpuart::Idlecfg;
 use panic_probe as _;
 
@@ -55,6 +57,16 @@ async fn exchange<'a>(
     })
     .await;
     n.unwrap()
+}
+
+/// Queue a break character after the transmitter's current data.
+async fn send_break<'a>(tx: &mut LpuartTx<'a, Dma<'a>>) {
+    tx.flush().await.unwrap();
+    let regs = hal::pac::LPUART2;
+    regs.ctrl().modify(|w| w.set_sbk(true));
+    regs.ctrl().modify(|w| w.set_sbk(false));
+    // The break and its stop bits, at 115200 baud.
+    Timer::after_micros(200).await;
 }
 
 #[embassy_executor::main]
@@ -171,6 +183,36 @@ async fn main(_spawner: Spawner) {
     let first_ok = n1 == 5 && buf[..5] == a[..5];
     let n2 = exchange(tx, rx, &b[..6], Duration::from_millis(1), &mut buf).await;
     check("long gap splits packets", first_ok && n2 == 6 && buf[..6] == b[..6]);
+
+    // A break inside a packet: that read fails, the next succeeds.
+    let (r, _) = join(rx.read_until_idle(&mut buf), async {
+        Timer::after_millis(1).await;
+        tx.write(&a[..5]).await.unwrap();
+        send_break(tx).await;
+        tx.write(&b[..6]).await.unwrap();
+    })
+    .await;
+    let n2 = exchange(tx, rx, &b[..6], Duration::from_millis(1), &mut buf).await;
+    check(
+        "error inside a packet returned with it",
+        r == Err(Error::Framing) && n2 == 6 && buf[..6] == b[..6],
+    );
+
+    // A break received before the read is armed: the characters waiting in
+    // the FIFO start the next packet, and that read fails.
+    tx.write(&a[..5]).await.unwrap();
+    send_break(tx).await;
+    Timer::after_millis(1).await;
+    let (r, _) = join(rx.read_until_idle(&mut buf), async {
+        Timer::after_millis(1).await;
+        tx.write(&b[..6]).await.unwrap();
+    })
+    .await;
+    let n2 = exchange(tx, rx, &b[..6], Duration::from_millis(1), &mut buf).await;
+    check(
+        "error waiting in the FIFO returned with the next packet",
+        r == Err(Error::Framing) && n2 == 6 && buf[..6] == b[..6],
+    );
 
     defmt::info!("DONE pass={} fail={}", unsafe { PASS }, unsafe { FAIL });
     loop {

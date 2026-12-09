@@ -7,6 +7,7 @@ use core::marker::PhantomData;
 use core::ops::{Deref, RangeInclusive};
 
 use embassy_hal_internal::{Peri, PeripheralType};
+use embassy_time::{Duration, Instant};
 use maitake_sync::WaitCell;
 use nxp_pac::adc::TcompIe;
 
@@ -413,6 +414,9 @@ pub enum Error {
     NoTrigger,
     /// Clock configuration error.
     ClockSetup(ClockError),
+    /// Calibration did not complete in the time its averaging setting and
+    /// the ADC clock allow.
+    CalibrationTimeout,
 }
 
 /// Result of an ADC conversion.
@@ -436,6 +440,8 @@ pub struct Adc<'a, M: Mode> {
     commands: &'a [Command<'a, ()>],
     num_triggers: u8,
     info: &'static Info,
+    /// Bound on each calibration wait.
+    cal_timeout: Duration,
     _wg: Option<WakeGuard>,
     _mode: PhantomData<M>,
 }
@@ -776,19 +782,42 @@ impl<'a, M: Mode> Adc<'a, M> {
             commands,
             num_triggers: triggers.len() as u8,
             info,
+            cal_timeout: calibration_timeout(parts.freq, config.calibration_average_mode),
             _wg: parts.wake_guard,
             _mode: PhantomData,
         })
     }
 
-    /// Perform offset calibration.
-    /// Waits for calibration to complete before returning.
-    pub fn do_offset_calibration(&mut self) {
-        // Enable calibration mode
+    /// Perform offset calibration, waiting for it to complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CalibrationTimeout`] if the ADC does not report the
+    /// calibration complete in time; the ADC is then left as it is, and
+    /// constructing the driver again resets it.
+    pub fn do_offset_calibration(&mut self) -> Result<(), Error> {
         self.info.regs().ctrl().modify(|w| w.set_calofs(true));
+        self.wait_calibration(|adc| adc.stat().read().cal_rdy())
+    }
 
-        // Wait for calibration to complete (polling status register)
-        while !self.info.regs().stat().read().cal_rdy() {}
+    /// Spin until `ready`, for at most the calibration timeout.
+    fn wait_calibration(&self, ready: impl Fn(pac::adc::Adc) -> bool) -> Result<(), Error> {
+        let regs = self.info.regs();
+        let deadline = Instant::now() + self.cal_timeout;
+        loop {
+            if ready(regs) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                // Read once more, in case the wait was preempted past the
+                // deadline.
+                return if ready(regs) {
+                    Ok(())
+                } else {
+                    Err(Error::CalibrationTimeout)
+                };
+            }
+        }
     }
 
     /// Calculate gain conversion result from gain adjustment factor.
@@ -817,11 +846,16 @@ impl<'a, M: Mode> Adc<'a, M> {
     }
 
     /// Perform automatic gain calibration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CalibrationTimeout`] as
+    /// [`do_offset_calibration`](Self::do_offset_calibration) does.
     #[cfg(not(feature = "_mcxn"))]
-    pub fn do_auto_calibration(&mut self) {
+    pub fn do_auto_calibration(&mut self) -> Result<(), Error> {
         self.info.regs().ctrl().modify(|w| w.set_cal_req(true));
 
-        while !self.info.regs().gcc0().read().rdy() {}
+        self.wait_calibration(|adc| adc.gcc0().read().rdy())?;
 
         let mut gcca = self.info.regs().gcc0().read().gain_cal() as u32;
         if gcca & 0x8000 != 0 {
@@ -835,18 +869,22 @@ impl<'a, M: Mode> Adc<'a, M> {
 
         self.info.regs().gcr0().modify(|w| w.set_rdy(true));
 
-        // Wait for calibration to complete (polling status register)
-        while !self.info.regs().stat().read().cal_rdy() {}
+        self.wait_calibration(|adc| adc.stat().read().cal_rdy())
     }
 
     /// Perform automatic gain calibration of the A and B sides (RM
     /// 41.5.1.2). `GCCn[GAIN_CAL]` is unsigned on MCXN.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CalibrationTimeout`] as
+    /// [`do_offset_calibration`](Self::do_offset_calibration) does.
     #[cfg(feature = "_mcxn")]
-    pub fn do_auto_calibration(&mut self) {
+    pub fn do_auto_calibration(&mut self) -> Result<(), Error> {
         let adc = self.info.regs();
         adc.ctrl().modify(|w| w.set_cal_req(true));
 
-        while !(adc.gcc(0).read().rdy() && adc.gcc(1).read().rdy()) {}
+        self.wait_calibration(|adc| adc.gcc(0).read().rdy() && adc.gcc(1).read().rdy())?;
 
         for side in 0..2 {
             let gcc = adc.gcc(side).read().gain_cal() as f32;
@@ -857,8 +895,18 @@ impl<'a, M: Mode> Adc<'a, M> {
             adc.gcr(side).modify(|w| w.set_rdy(true));
         }
 
-        while !adc.stat().read().cal_rdy() {}
+        self.wait_calibration(|adc| adc.stat().read().cal_rdy())
     }
+}
+
+/// Bound on one calibration wait: a calibration step converts
+/// `2^CAL_AVGS` samples, and each conversion takes well under 256 ADC clocks
+/// with the longest sample time. Four times that, plus 10 ms for the
+/// analog power-up, leaves ample margin.
+fn calibration_timeout(adc_clock_hz: u32, averages: CalAvgs) -> Duration {
+    let samples = 1u64 << averages.to_bits().min(10);
+    let cycles = 4 * (samples + 1) * 256;
+    Duration::from_millis(10) + Duration::from_micros(cycles * 1_000_000 / u64::from(adc_clock_hz.max(1)))
 }
 
 impl<'a, M: Mode> Drop for Adc<'a, M> {

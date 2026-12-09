@@ -94,7 +94,9 @@ VDD_CORE/4, VDD_SYS/4 and VDD_DCDC/4 channels. Gain calibration covers both
 sides, and results go to FIFO 0. The functional clock is FRO12M or FRO_HF
 through the 8-bit `ADCnCLKDIV`. The driver enables VREF's low-power bandgap,
 which supplies the ADC bias current. The temperature sensor is not supported on
-MCXN yet.
+MCXN yet. Offset and gain calibration return
+`Error::CalibrationTimeout` if the ADC does not finish within a bound derived
+from the ADC clock and the calibration averaging.
 
 The `opamp` module drives OPAMP0 to OPAMP2, on the parts that have them, in
 buffer, noninverting, inverting, PGA and standalone modes, with the reference
@@ -128,6 +130,8 @@ With FRO12M, FIRC (`fro_hf`) is stopped unless `ClocksConfig::fro_hf` or
 `fro_hf_div` asks for it. `Freqme::trim_firc` trims FIRC against OSC32K by
 adjusting `FIRCTRIM[TRIMFINE]` (steps of about 450 ppm), until the next
 reset; the SCG's automatic FIRC trim works only in FIRC's 144 MHz range.
+FREQME's `Config::reference_hz` and `target_hz` let it measure inputs started
+outside the HAL's clock configuration.
 `init` also stops the clocks the boot ROM leaves running for
 CPU1, ELS, PKC and PKC RAM, and DMA1 is clocked only once one of its channels
 is taken.
@@ -176,7 +180,10 @@ The RTC uses the MCXA5xx IRTC driver, from FRO16K or OSC32K, and can drive its
 32 kHz or 1 Hz output on `RTC_CLKOUT` (P5_3) with `Rtc::new_with_clkout`. WWDT0
 and WWDT1 use the MCXA watchdog driver, from `clk_1m` (WWDT1 also from FRO16K
 or `fro_hf_div`) through a 1 to 64 divider; they stop while a debugger halts
-the core. `reset_reason` reads the CMC reset status.
+the core. `reset_reason` reads the CMC reset status of the last reset, and
+`sticky_reset_reason` every reset since the previous boot, including a
+watchdog reset that the boot ROM follows with a software reset when the CMPA
+sets up dual-image boot.
 
 CAN0 and CAN1 use the FlexCAN driver, clocked from PLL0, `clk_in` or FRO_HF
 through `FLEXCANnCLKDIV`, with pin traits generated from the PAC metadata.
@@ -192,11 +199,24 @@ FlexSPI0 uses the FlexSPI NOR driver, clocked from PLL0 or FRO_HF through the
 PAC metadata (ALT8). The four flash devices (A1, A2, B1, B2) share one serial
 address space; the driver gives the selected device all of it, so commands for
 a port-B flash address it from 0. MCXN's octal data lines have pin traits, but
-the driver uses at most four.
+the driver uses at most four. Writes go out exactly as given (`FLSHCR4[WMOPT1]`
+set, no DQS write mask), so page programs take any alignment.
+`NorFlash::blocking_command` and `command_async` run any LUT sequence with an
+address and up to 128 bytes read or 256 bytes written, for status and
+configuration registers, resets and other erase sizes; `set_sequence` replaces
+a LUT sequence, such as the read sequence, at run time.
+`FlashConfig::pad_pulls` sets the pads' pull resistors, such as pull-ups on
+`~WP` and `~HOLD` for single-line transfers.
 
 Other MCXN peripherals are not supported yet. Only MCXN556S and
 MCXN947 have been hardware validated; no hardware-validation claim is made for
-other chip selections. Power Down and Deep Power Down are not supported.
+other chip selections. Power Down is not supported. `deep_power_down` enters
+Deep Power Down with WUU wake-up pins and modules (the RTC alarm, LPTMR, CMP
+and others; `Rtc::arm_alarm` arms the RTC alarm without waiting) and keeps
+chosen RAMA banks through the VBAT SRAM regulator; the chip wakes through a
+reset. With the CMPA set for dual-image boot the boot ROM follows that reset
+with a software reset, which clears the WUU's pin flags and reports a
+software reset.
 
 The clock setup retains inherited RAM ECC settings and security/calibration
 state. Nominal clock frequencies are checked through
