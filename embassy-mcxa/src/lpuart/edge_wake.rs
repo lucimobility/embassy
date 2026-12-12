@@ -19,12 +19,10 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use super::STAT_RW;
 use crate::clocks::{WakeHold, deep_sleep_count};
 use crate::pac::lpuart::Lpuart;
 
-/// `STAT` read-write fields (`MSBF`, `RXINV`, `RWUID`, `BRK13`, `LBKDE`),
-/// preserved when writing 1 to a single flag.
-const STAT_RW: u32 = 0x3e00_0000;
 /// `STAT[RXEDGIF]`.
 const STAT_RXEDGIF: u32 = 1 << 30;
 /// `TOCR[TOEN]` for timeouts 0 and 1.

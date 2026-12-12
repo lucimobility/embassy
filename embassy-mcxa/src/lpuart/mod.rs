@@ -52,6 +52,12 @@ pub(crate) struct State {
     single_wire: AtomicBool,
     #[cfg(feature = "_mcxn")]
     edge_wake: edge_wake::EdgeWake,
+    /// `STAT` error flags seen by the buffered interrupt handler and not yet
+    /// returned by a read.
+    rx_error: AtomicU32,
+    /// Overrun, framing, parity and noise errors seen by the buffered
+    /// interrupt handler.
+    rx_error_counts: [AtomicU32; 4],
 }
 
 /// Value corresponding to either the Tx or the Rx part of the Uart being active.
@@ -113,7 +119,91 @@ impl State {
             single_wire: AtomicBool::new(false),
             #[cfg(feature = "_mcxn")]
             edge_wake: edge_wake::EdgeWake::new(),
+            rx_error: AtomicU32::new(0),
+            rx_error_counts: [const { AtomicU32::new(0) }; 4],
         }
+    }
+
+    /// Record the `STAT` error flags in `flags`, to be returned by the next
+    /// buffered read and counted.
+    fn record_rx_errors(&self, flags: u32) {
+        self.rx_error.fetch_or(flags, Ordering::Relaxed);
+        for (i, flag) in [STAT_OR, STAT_FE, STAT_PF, STAT_NF].into_iter().enumerate() {
+            if flags & flag != 0 {
+                self.rx_error_counts[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn reset_rx_errors(&self) {
+        self.rx_error.store(0, Ordering::Relaxed);
+        for count in &self.rx_error_counts {
+            count.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The most serious error recorded since the last call, clearing them all.
+    fn take_rx_error(&self) -> Option<Error> {
+        error_from_stat(self.rx_error.swap(0, Ordering::Relaxed))
+    }
+
+    fn rx_error_counts(&self) -> RxErrorCounts {
+        let [overrun, framing, parity, noise] = self.rx_error_counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+        RxErrorCounts {
+            overrun,
+            framing,
+            parity,
+            noise,
+        }
+    }
+}
+
+/// Receive errors counted by the buffered driver since it was created. Each
+/// count wraps.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct RxErrorCounts {
+    /// Bytes arrived with the receive FIFO full (`STAT[OR]`) and were lost,
+    /// along with every byte after them until the flag was cleared.
+    pub overrun: u32,
+    /// Stop bit read as 0 (`STAT[FE]`).
+    pub framing: u32,
+    /// Parity mismatch (`STAT[PF]`).
+    pub parity: u32,
+    /// Noise detected in a received byte (`STAT[NF]`).
+    pub noise: u32,
+}
+
+/// `STAT` read-write fields (`MSBF`, `RXINV`, `RWUID`, `BRK13`, `LBKDE`),
+/// preserved when writing 1 to clear flags.
+const STAT_RW: u32 = 0x3e00_0000;
+const STAT_IDLE: u32 = 1 << 20;
+const STAT_OR: u32 = 1 << 19;
+const STAT_NF: u32 = 1 << 18;
+const STAT_FE: u32 = 1 << 17;
+const STAT_PF: u32 = 1 << 16;
+/// The receive error flags of `STAT`.
+const STAT_RX_ERRORS: u32 = STAT_OR | STAT_NF | STAT_FE | STAT_PF;
+
+/// Clear the write-1-to-clear `STAT` flags in `flags`, keeping the
+/// read-write fields as they are.
+fn clear_stat_flags(regs: crate::pac::lpuart::Lpuart, flags: u32) {
+    let stat = regs.stat().read().0;
+    regs.stat().write(|w| w.0 = (stat & STAT_RW) | flags);
+}
+
+/// The most serious receive error in the `STAT` flags `flags`.
+fn error_from_stat(flags: u32) -> Option<Error> {
+    if flags & STAT_OR != 0 {
+        Some(Error::Overrun)
+    } else if flags & STAT_PF != 0 {
+        Some(Error::Parity)
+    } else if flags & STAT_FE != 0 {
+        Some(Error::Framing)
+    } else if flags & STAT_NF != 0 {
+        Some(Error::Noise)
+    } else {
+        None
     }
 }
 
@@ -490,34 +580,13 @@ fn tx_complete(info: &'static Info) -> bool {
 }
 
 fn check_and_clear_rx_errors(info: &'static Info) -> Result<(), Error> {
-    let stat = info.regs().stat().read();
-
-    // Check for overrun first - other error flags are prevented when OR is set
-    let or_set = stat.or();
-    let pf_set = stat.pf();
-    let fe_set = stat.fe();
-    let nf_set = stat.nf();
-
-    // Clear all errors before returning
-    info.regs().stat().write(|w| {
-        w.set_or(or_set);
-        w.set_pf(pf_set);
-        w.set_fe(fe_set);
-        w.set_nf(nf_set);
-    });
-
-    // Return error source
-    if or_set {
-        Err(Error::Overrun)
-    } else if pf_set {
-        Err(Error::Parity)
-    } else if fe_set {
-        Err(Error::Framing)
-    } else if nf_set {
-        Err(Error::Noise)
-    } else {
-        Ok(())
+    let stat = info.regs().stat().read().0;
+    let errors = stat & STAT_RX_ERRORS;
+    if errors != 0 {
+        info.regs().stat().write(|w| w.0 = (stat & STAT_RW) | errors);
     }
+    // Overrun first: it keeps the other flags from setting.
+    error_from_stat(errors).map_or(Ok(()), Err)
 }
 
 fn has_rx_data_pending(info: &'static Info) -> bool {
@@ -1188,6 +1257,12 @@ impl<'a, M: Mode> LpuartRx<'a, M> {
     #[cfg(feature = "_mcxn")]
     pub fn wake_drops(&self) -> u32 {
         self.state.edge_wake.drops()
+    }
+
+    /// Receive errors the buffered driver's interrupt handler has seen on
+    /// this LPUART. Other modes leave the counts at zero.
+    pub fn rx_error_counts(&self) -> RxErrorCounts {
+        self.state.rx_error_counts()
     }
 
     /// Change the baud rate of the whole LPUART, as [`Lpuart::set_baudrate`]

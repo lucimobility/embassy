@@ -532,7 +532,7 @@ impl<'a> LpuartRx<'a, Dma<'a>> {
 
                 // A stale IDLE flag from the previous packet would end this
                 // transfer before any data arrives.
-                self.info.regs().stat().write(|w| w.set_idle(true));
+                clear_stat_flags(self.info.regs(), STAT_IDLE);
                 self.info.regs().baud().modify(|w| {
                     w.set_rdmae(true);
                     w.set_ridmae(true);
@@ -792,7 +792,7 @@ impl<const N: usize, const LEN: usize> PacketDmaLpuartRx<'_, N, LEN> {
                 .setup_packet_ring(regs.data().as_ptr() as *const u8, self.ring)?;
         }
         // A stale IDLE flag would end the first slot before any data arrives.
-        regs.stat().write(|w| w.set_idle(true));
+        clear_stat_flags(regs, STAT_IDLE);
         regs.baud().modify(|w| {
             w.set_rdmae(true);
             w.set_ridmae(true);

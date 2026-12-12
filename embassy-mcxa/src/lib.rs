@@ -114,6 +114,8 @@ pub mod sgi;
 pub mod spi;
 #[cfg(mcxa_trng)]
 pub mod trng;
+#[cfg(feature = "_mcxn")]
+pub mod vbat_retention;
 #[cfg(mcx_n_vref)]
 pub mod vref;
 #[cfg(any(mcxa_wwdt, mcx_n_wwdt))]

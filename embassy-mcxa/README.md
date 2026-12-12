@@ -61,6 +61,10 @@ functional clock as the first, or it fails with
 lpuart::BufferedInterruptHandler<LPUART2>,
 i2c::controller::InterruptHandler<LPI2C2>`). The shared UART has no RTS/CTS.
 
+The buffered LPUART's `read` returns an overrun, framing, parity or noise
+error once, ahead of the data received around it, and `rx_error_counts`
+counts each kind.
+
 `rom` binds the boot ROM API tree at `0x1303_FC00`, which the N24x, N52x, N53x,
 N54x and N94x share (the N23x and N55x have other ROMs, and no `rom` module).
 It provides internal flash erase, program, verify and read, with an
@@ -216,7 +220,12 @@ and others; `Rtc::arm_alarm` arms the RTC alarm without waiting) and keeps
 chosen RAMA banks through the VBAT SRAM regulator; the chip wakes through a
 reset. With the CMPA set for dual-image boot the boot ROM follows that reset
 with a software reset, which clears the WUU's pin flags and reports a
-software reset.
+software reset. `vbat_retention` keeps RAMA banks with VDD switched off (VBAT
+mode): it starts the regulator, hands RAMA over to it before a software-driven
+power-off, drives `VBAT_WAKEUP_b`, takes RAMA back after the power-on reset,
+and reads and writes the two VBAT backup registers. The hand-over and take-back
+are hardware validated across a software reset; VBAT mode itself needs a cell
+on VDD_BAT and has not been.
 
 The clock setup retains inherited RAM ECC settings and security/calibration
 state. Nominal clock frequencies are checked through

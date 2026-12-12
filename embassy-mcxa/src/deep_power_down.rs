@@ -35,7 +35,7 @@ use core::marker::PhantomData;
 use embassy_hal_internal::{Peri, PeripheralType};
 
 use crate::gpio::{GpioPin, Mux, Pull};
-use crate::pac;
+use crate::{pac, vbat_retention};
 
 /// `SPC SC[ISO_CLR]`: pad isolation of VDD_CORE_MAIN (ports 1 to 4) and
 /// VDD_CORE_WAKE (port 0), write 1 to release.
@@ -55,15 +55,6 @@ const LP_CFG_DETECTORS: u32 = 0b111111 << 24;
 const LP_CFG_GLITCH_DETECT_DISABLE: u32 = 1 << 12;
 /// `ACTIVE_CFG` LVD and HVD enables of the core, system and I/O supplies.
 const ACTIVE_CFG_DETECTORS: u32 = 0b111111 << 24;
-/// VBAT `FROCTLA[FRO_EN]`.
-const FROCTL_FRO_EN: u32 = 1 << 0;
-/// VBAT `LDOCTLA`: bandgap, LDO_RAM and the bandgap's refresh mode.
-const LDOCTL_ON: u32 = 0b111;
-/// VBAT `LDORAMC[RET]` shift: a set bit drops that RAMA bank.
-const LDORAMC_RET_SHIFT: u32 = 8;
-/// Polls for `STATUSA[LDO_RDY]`, which the RM gives as about 8 ms: about
-/// 100 ms at 150 MHz.
-const LDO_READY_POLLS: u32 = 5_000_000;
 
 /// Which edges of a wake-up pin wake the chip.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -295,34 +286,13 @@ fn configure_pin(pin: &impl GpioPin, pull: Pull) {
 
 /// Start the VBAT SRAM regulator and retain `banks` of RAMA, or retain none.
 fn configure_retention(banks: u8) -> Result<(), Error> {
-    let vbat = pac::VBAT0;
     if banks != 0 {
-        if vbat.froctla().read().0 & FROCTL_FRO_EN == 0 {
-            if vbat.frolcka().read().0 & 1 != 0 {
-                return Err(Error::RetentionRegulatorLocked);
-            }
-            vbat.froctla().write(|w| w.0 = FROCTL_FRO_EN);
-            // B holds the inverse of A's implemented bits.
-            vbat.froctlb().write(|w| w.0 = 0);
-        }
-        if vbat.ldoctla().read().0 & LDOCTL_ON != LDOCTL_ON {
-            if vbat.ldolcka().read().0 & 1 != 0 {
-                return Err(Error::RetentionRegulatorLocked);
-            }
-            vbat.ldoctla().write(|w| w.0 = LDOCTL_ON);
-            vbat.ldoctlb().write(|w| w.0 = 0);
-        }
-        let mut polls = LDO_READY_POLLS;
-        while !vbat.statusa().read().ldo_rdy() {
-            polls -= 1;
-            if polls == 0 {
-                return Err(Error::RetentionRegulatorTimeout);
-            }
-        }
+        vbat_retention::start_regulator().map_err(|e| match e {
+            vbat_retention::Error::RegulatorTimeout => Error::RetentionRegulatorTimeout,
+            _ => Error::RetentionRegulatorLocked,
+        })?;
     }
-    let ret = u32::from(!banks & 0xf) << LDORAMC_RET_SHIFT;
-    vbat.ldoramc()
-        .modify(|w| w.0 = (w.0 & !(0xf << LDORAMC_RET_SHIFT)) | ret);
+    vbat_retention::set_retained_banks(banks);
     Ok(())
 }
 

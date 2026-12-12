@@ -39,6 +39,7 @@ impl<'a> Lpuart<'a, Buffered> {
                 return Err(Error::InvalidArgument);
             }
             unsafe { T::state().rx_buf.init(rx_buffer.as_mut_ptr(), rx_buffer.len()) };
+            T::state().reset_rx_errors();
         }
 
         #[cfg(feature = "_mcxn")]
@@ -375,6 +376,11 @@ impl<'a> Lpuart<'a, Buffered> {
     pub fn wake_drops(&self) -> u32 {
         self.rx.wake_drops()
     }
+
+    /// See [`LpuartRx::rx_error_counts`].
+    pub fn rx_error_counts(&self) -> RxErrorCounts {
+        self.rx.rx_error_counts()
+    }
 }
 
 impl<'a> LpuartTx<'a, Buffered> {
@@ -605,14 +611,29 @@ impl<'a> LpuartRx<'a, Buffered> {
         Ok(res)
     }
 
-    /// Read data asynchronously
+    /// Read data asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// A receive error the interrupt handler saw since the previous read
+    /// ([`Error::Overrun`], [`Error::Parity`], [`Error::Framing`] or
+    /// [`Error::Noise`], the most serious when there were several) is
+    /// returned once, ahead of the data. The bytes received around it stay
+    /// in the buffer for the next read; after an overrun, some are missing.
+    /// [`rx_error_counts`](Self::rx_error_counts) counts every error.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         if buf.is_empty() {
             return Ok(0);
         }
 
-        // Wait for some data to be available
-        self.state.rx_waker.wait_for(|| !self.state.rx_buf.is_empty()).await?;
+        // Wait for some data or an error
+        self.state
+            .rx_waker
+            .wait_for(|| !self.state.rx_buf.is_empty() || self.state.rx_error.load(Ordering::Relaxed) != 0)
+            .await?;
+        if let Some(e) = self.state.take_rx_error() {
+            return Err(e);
+        }
 
         // Now do a normal try_read, we know it will return a non-zero amount
         Ok(self.try_read(buf))
@@ -690,26 +711,24 @@ impl<T: Instance> crate::interrupt::typelevel::Handler<T::Interrupt> for Buffere
         let has_rx_fifo = param.rxfifo() > 0;
         let has_tx_fifo = param.txfifo() > 0;
 
-        // Handle overrun error
-        if stat.or() {
-            regs.stat().write(|w| w.set_or(true));
+        let errors = stat.0 & STAT_RX_ERRORS;
+        let drain = ctrl.rie() && (has_rx_data_pending(T::info()) || stat.idle());
+        // IDLE is cleared before the FIFO is drained: a byte that lands
+        // after the drain then raises IDLE again once the line goes quiet,
+        // rather than having that event cleared with the earlier one and
+        // waiting below the watermark for more data.
+        let clear = errors | if drain && stat.idle() { STAT_IDLE } else { 0 };
+        if clear != 0 {
+            regs.stat().write(|w| w.0 = (stat.0 & STAT_RW) | clear);
+        }
+        if errors != 0 && !discard {
+            state.record_rx_errors(errors);
             T::PERF_INT_WAKE_INCR();
             state.rx_waker.wake();
         }
 
-        // Clear other error flags
-        if stat.pf() {
-            regs.stat().write(|w| w.set_pf(true));
-        }
-        if stat.fe() {
-            regs.stat().write(|w| w.set_fe(true));
-        }
-        if stat.nf() {
-            regs.stat().write(|w| w.set_nf(true));
-        }
-
         // Handle RX data
-        if ctrl.rie() && (has_rx_data_pending(T::info()) || stat.idle()) {
+        if drain {
             let mut pushed_any = false;
             let mut writer = unsafe { state.rx_buf.writer() };
 
@@ -737,11 +756,6 @@ impl<T: Instance> crate::interrupt::typelevel::Handler<T::Interrupt> for Buffere
             if pushed_any {
                 T::PERF_INT_WAKE_INCR();
                 state.rx_waker.wake();
-            }
-
-            // Clear idle flag if set
-            if stat.idle() {
-                regs.stat().write(|w| w.set_idle(true));
             }
         }
 
