@@ -1563,14 +1563,21 @@ where
         use embedded_hal_1::spi::Operation;
         // The chip select stays asserted through the delays too.
         let _busy = crate::clocks::busy_guard();
-        self.pcs_hold = true;
+        // On cancellation the inner operation drops first, retiring DMA.
+        // Release PCS before allowing the peripheral clock to stop.
+        let mut bus = DropGuard::new(self, |spi| {
+            spi.pcs_hold = false;
+            spi.info.regs().ier().write(|_| {});
+            let _ = spi.blocking_flush();
+        });
+        bus.pcs_hold = true;
         let mut result = Ok(());
         for op in operations {
             result = match op {
-                Operation::Read(buf) => self.async_read(buf).await,
-                Operation::Write(buf) => self.async_write(buf).await,
-                Operation::Transfer(read, write) => self.async_transfer(read, write).await,
-                Operation::TransferInPlace(buf) => self.async_transfer_in_place(buf).await,
+                Operation::Read(buf) => bus.async_read(buf).await,
+                Operation::Write(buf) => bus.async_write(buf).await,
+                Operation::Transfer(read, write) => bus.async_transfer(read, write).await,
+                Operation::TransferInPlace(buf) => bus.async_transfer_in_place(buf).await,
                 Operation::DelayNs(ns) => {
                     embassy_time::Timer::after_nanos(*ns as u64).await;
                     Ok(())
@@ -1580,8 +1587,9 @@ where
                 break;
             }
         }
-        self.pcs_hold = false;
-        let flushed = self.async_flush().await;
+        bus.pcs_hold = false;
+        let flushed = bus.async_flush().await;
+        DropGuard::dismiss(bus);
         result.and(flushed)
     }
 }
