@@ -219,6 +219,13 @@ impl<'d> Flex<'d, Async> {
         gpio.isfr(0).write(|w| w.0 = 1 << pin_index);
         gpio.icr(pin_index).write(|w| w.set_isf(true));
 
+        // The wait map unregisters the waker on cancellation. Also disarm
+        // the pin before a subsequent wait can subscribe to the same key.
+        let disarm = core::mem::DropGuard::new((), |()| {
+            gpio.icr(pin_index).write(|w| w.set_isf(true));
+            gpio.isfr(0).write(|w| w.0 = 1 << pin_index);
+        });
+
         // Pin interrupt configuration
         gpio.icr(pin_index).modify(|w| {
             // Route the pin to the GPIOn0 line and ISFR0 that the handler services.
@@ -232,6 +239,7 @@ impl<'d> Flex<'d, Async> {
         // Again, technically, this could return a result, but for the same reasons
         // as above, this can't be an error in our case, so just wait for it to complete
         _ = w.await;
+        core::mem::DropGuard::dismiss(disarm);
     }
 
     /// Wait until the pin is high. If it is already high, return immediately.
