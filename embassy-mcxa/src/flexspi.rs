@@ -941,7 +941,7 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
     }
 
     fn load_lut(&mut self, table: lookup::LookupTable) {
-        self.blocking_wait_bus_idle();
+        self.wait_idle();
         self.set_lut_lock(false);
 
         for index in 0..LUT_WORD_COUNT {
@@ -1048,7 +1048,7 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
             return Err(IoError::InvalidSequence);
         }
         self.flash.lookup_table = self.flash.lookup_table.custom_command(index, sequence);
-        self.blocking_wait_bus_idle();
+        self.recover_idle();
         self.set_lut_lock(false);
         for (word_index, word) in sequence.into_words().iter().enumerate() {
             self.info
@@ -1128,15 +1128,11 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
             .write_value(Lutcr(if lock { 0x01 } else { 0x02 }));
     }
 
-    fn blocking_wait_bus_idle(&self) {
-        self.wait_idle();
-    }
-
     fn wait_idle(&self) {
         while !self.info.regs.sts0().read().seqidle() {}
     }
 
-    fn prepare_ip_transfer(&mut self) {
+    fn recover_idle(&mut self) {
         // Recover from a previous async operation that was cancelled (its future
         // dropped) mid-command -- e.g. the caller wrapped it in `with_timeout`
         // and it elapsed. That can leave the sequence engine non-idle (CS
@@ -1157,6 +1153,10 @@ impl<'d, M: Mode> InnerFlexSpi<'d, M> {
             self.software_reset();
         }
         self.wait_idle();
+    }
+
+    fn prepare_ip_transfer(&mut self) {
+        self.recover_idle();
         self.info.pending_events().store(0, Ordering::Release);
 
         self.info.regs.inten().write(|_| {});
