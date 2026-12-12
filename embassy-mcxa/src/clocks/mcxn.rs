@@ -1628,57 +1628,63 @@ pub mod periph_helpers {
         power: Option<super::PoweredClock>,
     ) -> Result<(PreEnableParts, FlexcommOwner), ClockError> {
         let source_hz = source.freq()?;
-        let claim = claim_flexcomm(index, function)?;
-        let owner = FlexcommOwner {
-            index: index as u8,
-            function,
-        };
+        // A joining interrupt executor must see the selected personality
+        // and stable clock as soon as the slot becomes visible.
+        let owner = critical_section::with(|_| {
+            let claim = claim_flexcomm(index, function)?;
+            let owner = FlexcommOwner {
+                index: index as u8,
+                function,
+            };
 
-        let syscon = pac::SYSCON0;
-        let clkdiv = syscon.flexcommclkdiv(index);
-        let select = |persel: Persel| {
-            flexcomm.pselid().write(|w| w.set_persel(persel));
-            if flexcomm.pselid().read().persel() != persel {
-                return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
-            }
-            Ok(())
-        };
-
-        match claim {
-            Claim::Join => {
-                if syscon.fcclksel(index).read().sel().to_bits() != source.sel_bits()
-                    || clkdiv.read().div() != div.into_bits()
-                {
-                    return Err(ClockError::FlexcommClockMismatch(index as u8));
-                }
-                // LPI2Cn keeps SDA/SCL on FC_P0/FC_P1 in both personalities, so
-                // switching from I2C to UART and I2C leaves it undisturbed.
-                let persel = function.persel();
-                if persel == Persel::UartAndI2c && flexcomm.pselid().read().persel() != persel {
-                    select(persel)?;
-                }
-            }
-            Claim::Fresh => {
-                unsafe { G::disable()? };
-
-                syscon.fcclksel(index).write(|w| w.set_sel(source.sel_bits().into()));
-                clkdiv.write(|w| {
-                    w.set_div(div.into_bits());
-                    w.set_halt(true);
-                    w.set_reset(true);
-                });
-                clkdiv.write(|w| w.set_div(div.into_bits()));
-                wait(ClockPhase::PeripheralGate, || !clkdiv.read().unstab())?;
-                if syscon.fcclksel(index).read().sel().to_bits() != source.sel_bits()
-                    || clkdiv.read().div() != div.into_bits()
-                {
+            let syscon = pac::SYSCON0;
+            let clkdiv = syscon.flexcommclkdiv(index);
+            let select = |persel: Persel| {
+                flexcomm.pselid().write(|w| w.set_persel(persel));
+                if flexcomm.pselid().read().persel() != persel {
                     return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
                 }
+                Ok(())
+            };
 
-                unsafe { G::initialize()? };
-                select(function.persel())?;
+            match claim {
+                Claim::Join => {
+                    if syscon.fcclksel(index).read().sel().to_bits() != source.sel_bits()
+                        || clkdiv.read().div() != div.into_bits()
+                    {
+                        return Err(ClockError::FlexcommClockMismatch(index as u8));
+                    }
+                    // LPI2Cn keeps SDA/SCL on FC_P0/FC_P1 in both personalities, so
+                    // switching from I2C to UART and I2C leaves it undisturbed.
+                    let persel = function.persel();
+                    if persel == Persel::UartAndI2c && flexcomm.pselid().read().persel() != persel {
+                        select(persel)?;
+                    }
+                }
+                Claim::Fresh => {
+                    unsafe { G::disable()? };
+
+                    syscon.fcclksel(index).write(|w| w.set_sel(source.sel_bits().into()));
+                    clkdiv.write(|w| {
+                        w.set_div(div.into_bits());
+                        w.set_halt(true);
+                        w.set_reset(true);
+                    });
+                    clkdiv.write(|w| w.set_div(div.into_bits()));
+                    wait(ClockPhase::PeripheralGate, || !clkdiv.read().unstab())?;
+                    if syscon.fcclksel(index).read().sel().to_bits() != source.sel_bits()
+                        || clkdiv.read().div() != div.into_bits()
+                    {
+                        return Err(ClockError::InvalidReadback(ClockPhase::PeripheralGate));
+                    }
+
+                    unsafe { G::initialize()? };
+                    select(function.persel())?;
+                }
             }
-        }
+
+            Ok::<_, ClockError>(owner)
+        })?;
 
         Ok((
             PreEnableParts {

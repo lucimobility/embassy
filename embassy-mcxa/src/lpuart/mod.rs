@@ -1010,12 +1010,15 @@ fn disable_peripheral(info: &'static Info) {
 
     // The interrupt line and the bus clock belong to the whole LP_FLEXCOMMn,
     // which LPI2Cn may still be using.
-    if crate::clocks::periph_helpers::release_flexcomm(info.flexcomm_index, FlexcommFunction::Uart) {
-        (info.int_disable)();
-        unsafe {
-            (info.clock_disable)();
+    // A new owner must not claim the block before the last owner gates it.
+    critical_section::with(|_| {
+        if crate::clocks::periph_helpers::release_flexcomm(info.flexcomm_index, FlexcommFunction::Uart) {
+            (info.int_disable)();
+            unsafe {
+                (info.clock_disable)();
+            }
         }
-    }
+    });
 }
 
 impl<M: Mode> Drop for LpuartTx<'_, M> {
