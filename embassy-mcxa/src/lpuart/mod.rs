@@ -210,6 +210,7 @@ fn error_from_stat(flags: u32) -> Option<Error> {
 pub(crate) struct Info {
     pub(crate) regs: crate::pac::lpuart::Lpuart,
     pub(crate) int_disable: fn(),
+    pub(crate) int_pend: fn(),
     pub(crate) clock_disable: unsafe fn(),
     /// `n` of the hosting `LP_FLEXCOMMn`, whose ownership is released with the peripheral.
     #[cfg(feature = "_mcxn")]
@@ -279,6 +280,7 @@ macro_rules! impl_lpuart_instance {
 
                     static INFO: $crate::lpuart::Info = $crate::lpuart::Info {
                         regs: $crate::pac::[<LPUART $n>],
+                        int_pend: $crate::interrupt::typelevel::$irq::pend,
                         int_disable: $crate::interrupt::typelevel::$irq::disable,
                         clock_disable: $crate::clocks::disable::<$crate::peripherals::[<LPUART $n>]>,
                         #[cfg(feature = "_mcxn")]
@@ -736,6 +738,8 @@ macro_rules! impl_lpuart_pin {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
+    /// DMA transfer failed.
+    Dma(crate::dma::TransferErrors),
     /// Read error
     Read,
     /// Buffer overflow
@@ -779,6 +783,7 @@ impl From<maitake_sync::Closed> for Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Error::Dma(e) => write!(f, "DMA transfer failed: {:?}", e),
             Error::Read => write!(f, "Read error"),
             Error::Overrun => write!(f, "Buffer overflow"),
             Error::Noise => write!(f, "Noise error"),

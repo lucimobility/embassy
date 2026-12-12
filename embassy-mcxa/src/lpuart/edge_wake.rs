@@ -113,8 +113,9 @@ impl EdgeWake {
             let stat = regs.stat().read().0;
             regs.stat().write(|w| w.0 = (stat & STAT_RW) | STAT_RXEDGIF);
             regs.baud().modify(|w| w.set_rxedgie(true));
+            // A pending edge takes a new hold as soon as interrupts resume.
+            let _ = self.rx.release();
         });
-        let _ = self.rx.release();
     }
 
     /// Stay awake while transmitting.

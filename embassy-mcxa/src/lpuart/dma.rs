@@ -501,6 +501,7 @@ impl<'a> LpuartRx<'a, Dma<'a>> {
     /// Returns [`Error::InvalidArgument`] for an empty buffer or one longer
     /// than the DMA transfer limit.
     ///
+    /// A DMA fault returns [`Error::Dma`].
     /// Returns [`Error::Overrun`], [`Error::Parity`], [`Error::Framing`] or
     /// [`Error::Noise`] in place of the packet when a character received for
     /// it, including any waiting in the FIFO before the call, had that error.
@@ -541,15 +542,9 @@ impl<'a> LpuartRx<'a, Dma<'a>> {
             }
 
             let guard = RxDmaGuard::new(rx_dma.reborrow(), self.info);
-            core::future::poll_fn(|cx| {
-                let _ = guard.dma.wait_cell().poll_wait(cx);
-                if guard.dma.is_done() {
-                    core::task::Poll::Ready(())
-                } else {
-                    core::task::Poll::Pending
-                }
-            })
-            .await;
+            core::future::poll_fn(|cx| guard.dma.poll_complete(cx))
+                .await
+                .map_err(Error::Dma)?;
 
             let received = guard.dma.daddr().wrapping_sub(start) as usize;
             guard.complete();
@@ -808,6 +803,9 @@ impl<const N: usize, const LEN: usize> PacketDmaLpuartRx<'_, N, LEN> {
     ///
     /// # Errors
     ///
+    /// A DMA fault returns [`Error::Dma`] once queued packets have been
+    /// drained. Drop and recreate the packet receiver to restart DMA.
+    ///
     /// LPUART receive errors, each reported once by the next read after it
     /// occurs, ahead of any packets still waiting: [`Error::Overrun`] when the
     /// receive FIFO overflowed (bytes were lost, for example while every slot
@@ -826,14 +824,22 @@ impl<const N: usize, const LEN: usize> PacketDmaLpuartRx<'_, N, LEN> {
             }
 
             core::future::poll_fn(|cx| {
-                let _ = self.dma.wait_cell().poll_wait(cx);
-                if unsafe { PacketRing::has_ready(self.ring) } {
-                    core::task::Poll::Ready(())
-                } else {
-                    core::task::Poll::Pending
+                loop {
+                    // A stored notification is consumed without registering a
+                    // waker. Only park after registration and a fresh check.
+                    let registered = self.dma.wait_cell().poll_wait(cx).is_pending();
+                    if let Some(errors) = self.dma.errors() {
+                        return core::task::Poll::Ready(Err(Error::Dma(errors)));
+                    }
+                    if unsafe { PacketRing::has_ready(self.ring) } {
+                        return core::task::Poll::Ready(Ok(()));
+                    }
+                    if registered {
+                        return core::task::Poll::Pending;
+                    }
                 }
             })
-            .await;
+            .await?;
         }
     }
 }

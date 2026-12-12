@@ -675,6 +675,22 @@ impl<'a> LpuartRx<'a, Buffered> {
             }
         }
 
+        if starting_len != window.len() {
+            cortex_m::interrupt::free(|_| {
+                let regs = self.info.regs();
+                if !regs.ctrl().read().rie() && !self.state.rx_buf.is_full() {
+                    regs.ctrl().modify(|w| {
+                        w.set_rie(true);
+                        w.set_ilie(true);
+                    });
+                    // IDLE may already have been acknowledged with a tail
+                    // still below the FIFO watermark.
+                    if has_rx_data_pending(self.info) {
+                        (self.info.int_pend)();
+                    }
+                }
+            });
+        }
         starting_len - window.len()
     }
 }
@@ -753,6 +769,18 @@ impl<T: Instance> crate::interrupt::typelevel::Handler<T::Interrupt> for Buffere
                 }
             }
 
+            // RDRF is level-sensitive. A full software ring cannot drain
+            // it and would keep re-entering the ISR ahead of the reader.
+            if !discard && state.rx_buf.is_full() {
+                cortex_m::interrupt::free(|_| {
+                    if state.rx_buf.is_full() {
+                        regs.ctrl().modify(|w| {
+                            w.set_rie(false);
+                            w.set_ilie(false);
+                        });
+                    }
+                });
+            }
             if pushed_any {
                 T::PERF_INT_WAKE_INCR();
                 state.rx_waker.wake();
